@@ -10,6 +10,8 @@ from memoria.api.schemas import (
     ConsolidateResponse,
     ConsolidationCluster,
     MemoryCreate,
+    MemoryContextRequest,
+    MemoryContextResponse,
     MemoryCreateResponse,
     MemoryHistoryResponse,
     MemoryListResponse,
@@ -28,7 +30,8 @@ from memoria.lifecycle.contradictions import HeuristicContradictionDetector
 from memoria.lifecycle.policy import LifecyclePolicy, get_lifecycle_policy
 from memoria.memory.service import MemoryService
 from memoria.retrieval.embeddings import EmbeddingProvider, get_embedding_provider
-from memoria.retrieval.retriever import MemoryRetriever, SearchFilters
+from memoria.retrieval.retriever import MemoryRetriever, RetrievalResult, SearchFilters, render_context
+from memoria.retrieval.tokens import TokenCounter, get_token_counter
 
 router = APIRouter(prefix="/memories", tags=["memories"])
 
@@ -45,8 +48,9 @@ def get_memory_retriever(
     db: Session = Depends(get_db),
     embedder: EmbeddingProvider = Depends(get_embedding_provider),
     policy: LifecyclePolicy = Depends(get_lifecycle_policy),
+    counter: TokenCounter = Depends(get_token_counter),
 ) -> MemoryRetriever:
-    return MemoryRetriever(db, embedder, policy)
+    return MemoryRetriever(db, embedder, policy, counter)
 
 
 def get_consolidator(
@@ -123,9 +127,38 @@ def search_memories(
     namespace: str = Depends(get_namespace),
     retriever: MemoryRetriever = Depends(get_memory_retriever),
 ) -> MemorySearchResponse:
-    """Rank memories by relevance to `query`: semantic similarity blended with recency and
-    importance. Only active memories by default."""
-    results = retriever.search(
+    """Rank memories by relevance to `query` under the chosen strategy (default `hybrid`:
+    similarity blended with recency and importance). Only active memories by default."""
+    result = _retrieve(retriever, namespace, request)
+    return MemorySearchResponse(**_search_fields(retriever, request, result))
+
+
+@router.post("/context", response_model=MemoryContextResponse)
+def build_context(
+    request: MemoryContextRequest,
+    namespace: str = Depends(get_namespace),
+    retriever: MemoryRetriever = Depends(get_memory_retriever),
+) -> MemoryContextResponse:
+    """Select the most useful memories that fit `token_budget` and render them as a
+    context block. Redundant memories are penalised (`diversity`, default 0.3)."""
+    result = _retrieve(retriever, namespace, request)
+    context = render_context(result.results)
+    # Tokenizing the joined block can differ slightly from the per-line sum.
+    while result.results and retriever.counter.count(context) > request.token_budget:
+        dropped = result.results.pop()
+        result.total_tokens -= dropped.tokens
+        result.omitted_for_budget += 1
+        context = render_context(result.results)
+    return MemoryContextResponse(
+        **_search_fields(retriever, request, result),
+        context=context,
+        token_budget=request.token_budget,
+        token_counter=retriever.counter.name,
+    )
+
+
+def _retrieve(retriever: MemoryRetriever, namespace: str, request: MemorySearchRequest) -> RetrievalResult:
+    return retriever.search(
         namespace,
         request.query,
         top_k=request.top_k,
@@ -136,20 +169,30 @@ def search_memories(
             memory_type=request.memory_type,
             status=request.status,
         ),
+        strategy=request.strategy,
+        diversity=request.diversity,
+        token_budget=request.token_budget,
     )
-    return MemorySearchResponse(
-        results=[
+
+
+def _search_fields(retriever: MemoryRetriever, request: MemorySearchRequest, result: RetrievalResult) -> dict:
+    return {
+        "results": [
             MemorySearchResult(
-                memory=MemoryResponse.model_validate(memory),
-                score=breakdown.score,
-                similarity=breakdown.similarity,
-                recency=breakdown.recency,
-                importance=breakdown.importance,
+                memory=MemoryResponse.model_validate(r.memory),
+                score=r.score,
+                similarity=r.similarity,
+                recency=r.recency,
+                importance=r.importance,
+                tokens=r.tokens,
             )
-            for memory, breakdown in results
+            for r in result.results
         ],
-        model=retriever.embedder.model_name,
-    )
+        "model": retriever.embedder.model_name,
+        "strategy": request.strategy,
+        "total_tokens": result.total_tokens,
+        "omitted_for_budget": result.omitted_for_budget,
+    }
 
 
 @router.post("/{memory_id}/supersede", response_model=SupersedeResponse, status_code=201)

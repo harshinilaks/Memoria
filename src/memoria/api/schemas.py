@@ -2,9 +2,10 @@ from datetime import datetime
 from typing import Any, Optional
 from uuid import UUID
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from memoria.database.models import MemoryStatus, MemoryType
+from memoria.retrieval.retriever import RetrievalStrategy
 
 
 class MemoryCreate(BaseModel):
@@ -144,8 +145,20 @@ class HealthResponse(BaseModel):
 class MemorySearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    query: str = Field(..., min_length=1, max_length=2000)
+    query: Optional[str] = Field(
+        None, min_length=1, max_length=2000, description="Required unless strategy is 'recency'."
+    )
     top_k: int = Field(10, ge=1, le=50)
+    strategy: RetrievalStrategy = RetrievalStrategy.HYBRID
+    diversity: float = Field(
+        0.0,
+        ge=0.0,
+        le=1.0,
+        description="Redundancy penalty (maximal marginal relevance). 0 ranks by relevance only.",
+    )
+    token_budget: Optional[int] = Field(
+        None, ge=1, le=100_000, description="Maximum total tokens of the returned memories."
+    )
     min_similarity: Optional[float] = Field(
         None, ge=-1.0, le=1.0, description="Minimum cosine similarity to include a result."
     )
@@ -154,15 +167,37 @@ class MemorySearchRequest(BaseModel):
     memory_type: Optional[MemoryType] = None
     status: MemoryStatus = MemoryStatus.ACTIVE
 
+    @model_validator(mode="after")
+    def query_required_for_semantic_strategies(self) -> "MemorySearchRequest":
+        if self.query is None and self.strategy is not RetrievalStrategy.RECENCY:
+            raise ValueError(f"query is required for strategy '{self.strategy.value}'")
+        return self
+
+
+class MemoryContextRequest(MemorySearchRequest):
+    top_k: int = Field(50, ge=1, le=200, description="Maximum number of memories.")
+    diversity: float = Field(0.3, ge=0.0, le=1.0)
+    token_budget: int = Field(..., ge=1, le=100_000)
+
 
 class MemorySearchResult(BaseModel):
     memory: MemoryResponse
-    score: float = Field(description="Weighted blend of similarity, recency and importance; results are sorted by it.")
-    similarity: float
+    score: float = Field(description="What results are ranked by under the chosen strategy.")
+    similarity: Optional[float] = Field(description="Cosine similarity to the query, if one was given.")
     recency: float
     importance: float
+    tokens: int = Field(description="Tokens this memory uses in the rendered context.")
 
 
 class MemorySearchResponse(BaseModel):
     results: list[MemorySearchResult]
     model: str
+    strategy: RetrievalStrategy
+    total_tokens: int
+    omitted_for_budget: int = Field(0, description="Candidates left out because they did not fit the budget.")
+
+
+class MemoryContextResponse(MemorySearchResponse):
+    context: str = Field(description="Selected memories rendered one per line, ready for a prompt.")
+    token_budget: int
+    token_counter: str

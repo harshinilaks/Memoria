@@ -115,6 +115,38 @@ class MemoryRepository:
         self.db.execute(text("SET LOCAL hnsw.iterative_scan = strict_order"))
         return [(memory, float(sim)) for memory, sim in self.db.execute(query).all()]
 
+    def recent(
+        self,
+        namespace: str,
+        *,
+        status: MemoryStatus = MemoryStatus.ACTIVE,
+        repository_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        memory_type: Optional[MemoryType] = None,
+        limit: int = 10,
+    ) -> Sequence[Memory]:
+        """Most recently changed memories first."""
+        query = select(Memory).where(Memory.namespace == namespace, Memory.status == status)
+        if repository_id is not None:
+            query = query.where(Memory.repository_id == repository_id)
+        if session_id is not None:
+            query = query.where(Memory.session_id == session_id)
+        if memory_type is not None:
+            query = query.where(Memory.memory_type == memory_type)
+        query = query.order_by(Memory.updated_at.desc(), Memory.id).limit(limit)
+        return self.db.execute(query).scalars().all()
+
+    def embeddings(self, memory_ids: Sequence[str], model: str) -> dict[str, Any]:
+        """Stored vectors (numpy arrays) for the given memories and model."""
+        if not memory_ids:
+            return {}
+        rows = self.db.execute(
+            select(MemoryEmbedding.memory_id, MemoryEmbedding.embedding).where(
+                MemoryEmbedding.memory_id.in_(memory_ids), MemoryEmbedding.model == model
+            )
+        ).all()
+        return {memory_id: vector for memory_id, vector in rows}
+
     def predecessors(self, memory_ids: Sequence[str], namespace: str) -> Sequence[Memory]:
         return self.db.execute(
             select(Memory)

@@ -22,6 +22,11 @@ class Settings(BaseSettings):
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     embedding_cache_dir: str | None = None
 
+    # Token counting for context budgets: "tiktoken" (exact for OpenAI models, close for
+    # others) or "chars" (offline estimate of 4 characters per token).
+    token_counter: Literal["tiktoken", "chars"] = "tiktoken"
+    token_encoding: str = "o200k_base"
+
     # Lifecycle thresholds (cosine similarity), tuned for BAAI/bge-small-en-v1.5.
     dedup_similarity_threshold: float = Field(default=0.92, ge=0.0, le=1.0)
     conflict_similarity_threshold: float = Field(default=0.80, ge=0.0, le=1.0)

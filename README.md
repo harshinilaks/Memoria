@@ -1,6 +1,6 @@
 # Memoria
 
-Memoria is a persistent memory infrastructure service for AI agents. It provides a FastAPI service backed by PostgreSQL with namespace-isolated memory CRUD (Phase 1), semantic search over memories using local embeddings and pgvector (Phase 2), and lifecycle management: deduplication, contradiction detection, supersession, recency- and importance-aware ranking, and consolidation (Phase 3).
+Memoria is a persistent memory infrastructure service for AI agents. It provides a FastAPI service backed by PostgreSQL with namespace-isolated memory CRUD (Phase 1), semantic search over memories using local embeddings and pgvector (Phase 2), and lifecycle management: deduplication, contradiction detection, supersession, recency- and importance-aware ranking, and consolidation (Phase 3), and context-budget optimization: token counting, multiple retrieval strategies, budget-constrained and redundancy-aware selection (Phase 4).
 
 ## Architecture
 
@@ -10,7 +10,7 @@ Memoria is a persistent memory infrastructure service for AI agents. It provides
 | Service | `memoria.memory.service` | Lifecycle rules (archive policy, access tracking), domain errors, logging |
 | Repository | `memoria.memory.repository` | Namespace-scoped SQL queries |
 | Lifecycle | `memoria.lifecycle` | Contradiction detection, duplicate classification, ranking scores, consolidation |
-| Retrieval | `memoria.retrieval` | `EmbeddingProvider` interface and providers, semantic search (`MemoryRetriever`), backfill |
+| Retrieval | `memoria.retrieval` | `EmbeddingProvider` interface and providers, retrieval strategies (`MemoryRetriever`), token counting, budget-constrained selection, backfill |
 | Data model | `memoria.database.models` | `Memory` and `MemoryEmbedding` entities, enums, indexes, constraints |
 | Core | `memoria.core` | Settings, domain exceptions, JSON logging |
 
@@ -51,6 +51,22 @@ Search fetches the nearest `max(40, 4 × top_k)` memories (up to 200) by similar
 - **recency** = `0.5 ^ (days since updated_at / 30)`: 1.0 when just written or reinforced, 0.5 after 30 days.
 - **importance** = `importance_score`, or a default by type when unset (fact and decision 0.6, observation 0.5, hypothesis 0.3), plus 0.05 per reinforcement, capped at 1.
 - Each result includes `score`, `similarity`, `recency` and `importance`. Weights and the half-life are configurable.
+
+### Context budgets
+
+Agents have limited context windows, so retrieval can be constrained by tokens, not just a result count.
+
+- **Token counting.** Each memory is rendered as one context line, `- [type] content`, and counted with `tiktoken` (`o200k_base` by default; exact for OpenAI models, a close estimate for others). Set `TOKEN_COUNTER=chars` for an offline estimate of 4 characters per token. The encoding file downloads on first use; set `TIKTOKEN_CACHE_DIR` to keep it.
+- **Strategies** (`strategy` on search and context):
+  - `hybrid` (default): the blended score above.
+  - `similarity`: cosine similarity only.
+  - `recency`: most recently changed first. `query` is optional; when given, `similarity` is reported and `min_similarity` applies.
+
+  `score` in each result is the value that strategy ranks by.
+- **Budget-constrained selection.** With `token_budget`, memories are taken greedily in ranked order, skipping any that no longer fit. The response reports `tokens` per result, `total_tokens` and `omitted_for_budget`. Greedy selection is not an optimal knapsack: a large, highly relevant memory can use budget two smaller ones would have shared.
+- **Redundancy-aware ranking.** `diversity` (0–1) applies maximal marginal relevance: each pick maximises `(1 − diversity) × score − diversity × (highest similarity to an already-picked memory)`, so the budget isn't spent on near-repeats. 0 ranks by score only.
+- **`POST /api/v1/memories/context`** takes the same fields as search, requires `token_budget` (up to 100,000), defaults to `top_k` 50 (up to 200) and `diversity` 0.3, and returns the selected memories plus `context`, a ready-to-paste block whose token count is at most the budget.
+- Only selected memories get `last_accessed_at` updated.
 
 ## Local development
 
@@ -118,6 +134,21 @@ curl -X POST http://localhost:8000/api/v1/memories/consolidate \
 curl -X POST http://localhost:8000/api/v1/memories/search \
   -H "Content-Type: application/json" \
   -d '{"query": "how do users log in?", "repository_id": "memoria", "top_k": 5}'
+
+# Search with a strategy, token budget and redundancy penalty
+curl -X POST http://localhost:8000/api/v1/memories/search \
+  -H "Content-Type: application/json" \
+  -d '{"query": "auth", "strategy": "similarity", "token_budget": 300, "diversity": 0.3}'
+
+# Most recent memories in a repository (no query needed)
+curl -X POST http://localhost:8000/api/v1/memories/search \
+  -H "Content-Type: application/json" \
+  -d '{"strategy": "recency", "repository_id": "memoria", "top_k": 5}'
+
+# Context block that fits a token budget
+curl -X POST http://localhost:8000/api/v1/memories/context \
+  -H "Content-Type: application/json" \
+  -d '{"query": "how do users log in?", "repository_id": "memoria", "token_budget": 500}'
 
 # Health (includes a database check; returns 503 if the database is unreachable)
 curl http://localhost:8000/health

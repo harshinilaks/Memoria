@@ -14,6 +14,7 @@ from memoria.api.dependencies import get_namespace
 from memoria.database.session import get_db
 from memoria.main import app
 from memoria.retrieval.embeddings import HashingEmbeddingProvider, get_embedding_provider
+from memoria.retrieval.tokens import CharacterTokenCounter, get_token_counter
 
 ROOT = Path(__file__).resolve().parents[2]
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
@@ -73,6 +74,7 @@ def db_session(engine: Engine) -> Generator[Session, None, None]:
 def client(db_session: Session) -> Generator[TestClient, None, None]:
     app.dependency_overrides[get_db] = lambda: db_session
     app.dependency_overrides[get_embedding_provider] = HashingEmbeddingProvider
+    app.dependency_overrides[get_token_counter] = CharacterTokenCounter
     with TestClient(app) as test_client:
         yield test_client
     app.dependency_overrides.clear()
