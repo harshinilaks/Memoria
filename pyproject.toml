@@ -15,12 +15,18 @@ dependencies = [
     "fastembed>=0.9.1",
     "pgvector>=0.5.1",
     "tiktoken>=0.9",
+    "mcp>=2.3,<3",
+    "openai>=1.0",
+    "httpx>=0.26.0",
 ]
+
+[project.scripts]
+memoria-mcp = "memoria.integrations.mcp_server:main"
+memoria-agent = "memoria.agent.cli:main"
 
 [dependency-groups]
 dev = [
     "pytest>=7.4.0",
-    "httpx>=0.26.0",
     "pytest-cov>=4.1.0",
 ]
 

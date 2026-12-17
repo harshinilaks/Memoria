@@ -1,6 +1,6 @@
 # Memoria
 
-Memoria is a persistent memory infrastructure service for AI agents. It provides a FastAPI service backed by PostgreSQL with namespace-isolated memory CRUD (Phase 1), semantic search over memories using local embeddings and pgvector (Phase 2), and lifecycle management: deduplication, contradiction detection, supersession, recency- and importance-aware ranking, and consolidation (Phase 3), and context-budget optimization: token counting, multiple retrieval strategies, budget-constrained and redundancy-aware selection (Phase 4).
+Memoria is a persistent memory infrastructure service for AI agents. It provides a FastAPI service backed by PostgreSQL with namespace-isolated memory CRUD (Phase 1), semantic search over memories using local embeddings and pgvector (Phase 2), and lifecycle management: deduplication, contradiction detection, supersession, recency- and importance-aware ranking, and consolidation (Phase 3), and context-budget optimization: token counting, multiple retrieval strategies, budget-constrained and redundancy-aware selection (Phase 4), and agent integration: an MCP server exposing memory tools and an example coding agent that keeps knowledge across independent sessions (Phase 5).
 
 ## Architecture
 
@@ -13,8 +13,8 @@ Memoria is a persistent memory infrastructure service for AI agents. It provides
 | Retrieval | `memoria.retrieval` | `EmbeddingProvider` interface and providers, retrieval strategies (`MemoryRetriever`), token counting, budget-constrained selection, backfill |
 | Data model | `memoria.database.models` | `Memory` and `MemoryEmbedding` entities, enums, indexes, constraints |
 | Core | `memoria.core` | Settings, domain exceptions, JSON logging |
-
-`integrations/` is a placeholder for later phases.
+| Integrations | `memoria.integrations` | MCP server (`mcp_server`) and the REST client it uses (`client`) |
+| Example agent | `memoria.agent` | OpenAI-compatible and scripted models, workspace tools, tool-calling loop, `memoria-agent` CLI |
 
 ### Design decisions
 
@@ -67,6 +67,73 @@ Agents have limited context windows, so retrieval can be constrained by tokens, 
 - **Redundancy-aware ranking.** `diversity` (0–1) applies maximal marginal relevance: each pick maximises `(1 − diversity) × score − diversity × (highest similarity to an already-picked memory)`, so the budget isn't spent on near-repeats. 0 ranks by score only.
 - **`POST /api/v1/memories/context`** takes the same fields as search, requires `token_budget` (up to 100,000), defaults to `top_k` 50 (up to 200) and `diversity` 0.3, and returns the selected memories plus `context`, a ready-to-paste block whose token count is at most the budget.
 - Only selected memories get `last_accessed_at` updated.
+
+### Agent integration (MCP)
+
+`memoria-mcp` is an [MCP](https://modelcontextprotocol.io) server, so MCP clients such as Claude Code, Cursor and Claude Desktop can use Memoria with one config entry. It is a thin client of the REST API, so the API must be running; namespace scoping, deduplication, contradiction detection and budget selection all stay in the API.
+
+Each server process is one agent session. It is configured by environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MEMORIA_API_URL` | `http://localhost:8000` | Memoria API |
+| `MEMORIA_REPOSITORY_ID` | none | Repository every tool is scoped to. Tools don't take a repository argument, so a model can't reach another repository's memories by guessing an ID |
+| `MEMORIA_AGENT_ID` | `mcp-agent` | Recorded on stored memories |
+| `MEMORIA_SESSION_ID` | random per process | Recorded on stored memories |
+| `MEMORIA_TOKEN_BUDGET` | `2000` | Default `recall` budget |
+
+| Tool | API call | Returns |
+|---|---|---|
+| `remember` | `POST /memories` | The new ID, or the existing one it merged into, plus possible contradictions |
+| `recall` | `POST /memories/context` | A context block that fits the token budget (no IDs) |
+| `search_memories` | `POST /memories/search` | Ranked memories with IDs |
+| `supersede_memory` | `POST /memories/{id}/supersede` | Old and replacement IDs |
+| `forget_memory` | `DELETE /memories/{id}` | Confirmation (archived, not deleted) |
+| `memory_history` | `GET /memories/{id}/history` | The version chain |
+
+API errors (unreachable API, 404, validation) come back as MCP tool errors the model can read and act on. The server also sends instructions telling the model to `recall` at the start of a task and to `remember` durable lessons, not task progress.
+
+Example client config (Claude Desktop / Cursor `mcpServers` format):
+
+```json
+{
+  "mcpServers": {
+    "memoria": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/Memoria", "memoria-mcp"],
+      "env": {"MEMORIA_API_URL": "http://localhost:8000", "MEMORIA_REPOSITORY_ID": "acme/shop"}
+    }
+  }
+}
+```
+
+Claude Code: `claude mcp add memoria --env MEMORIA_REPOSITORY_ID=acme/shop -- uv run --directory /path/to/Memoria memoria-mcp`.
+
+### Example coding agent
+
+`memoria.agent` is a small tool-calling coding agent. It has workspace tools (`list_files`, `read_file`, `write_file`, `run_tests`, confined to one directory) plus the MCP memory tools. Each run starts its own `memoria-mcp` server over stdio with a new session ID, so the only thing shared between runs is what's stored in Memoria.
+
+- **Models.** It uses the OpenAI-compatible chat completions API, so the same code works with OpenAI or a local [Ollama](https://ollama.com) model. `ScriptedLLM` replays fixed tool calls for tests and the demo, with no model or key.
+- **Without memory.** `--no-memory` runs the same agent with no memory tools, as a baseline.
+
+| Variable | Meaning |
+|---|---|
+| `LLM_MODEL` | Model name, e.g. `gpt-4.1-mini` or `qwen2.5:7b` |
+| `LLM_BASE_URL` | Unset for OpenAI; `http://localhost:11434/v1` for Ollama |
+| `LLM_API_KEY` / `OPENAI_API_KEY` | API key; not needed for Ollama |
+
+```bash
+# Scripted demo: session 1 learns the shop's money conventions, session 2 recalls them
+uv run python examples/coding_agent_demo.py
+
+# The same two sessions driven by a model
+LLM_BASE_URL=http://localhost:11434/v1 LLM_MODEL=qwen2.5:7b uv run python examples/coding_agent_demo.py --llm
+
+# Run the agent on your own repository
+LLM_MODEL=gpt-4.1-mini OPENAI_API_KEY=... uv run memoria-agent --workspace ../my-repo "Fix the failing test"
+```
+
+With Ollama, start the server with a larger context window, e.g. `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`. The default can be as small as 4,096 tokens, and Ollama silently drops the oldest messages, including the task, once a conversation outgrows it; the tool definitions alone are about 1,400 tokens. Small models (3B parameters and below) also often call tools with wrong arguments or store task progress instead of lessons.
 
 ## Local development
 
