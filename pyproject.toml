@@ -23,6 +23,7 @@ dependencies = [
 [project.scripts]
 memoria-mcp = "memoria.integrations.mcp_server:main"
 memoria-agent = "memoria.agent.cli:main"
+memoria-bench = "memoria.benchmarks.cli:main"
 
 [dependency-groups]
 dev = [

@@ -1,6 +1,6 @@
 # Memoria
 
-Memoria is a persistent memory infrastructure service for AI agents. It provides a FastAPI service backed by PostgreSQL with namespace-isolated memory CRUD (Phase 1), semantic search over memories using local embeddings and pgvector (Phase 2), and lifecycle management: deduplication, contradiction detection, supersession, recency- and importance-aware ranking, and consolidation (Phase 3), and context-budget optimization: token counting, multiple retrieval strategies, budget-constrained and redundancy-aware selection (Phase 4), and agent integration: an MCP server exposing memory tools and an example coding agent that keeps knowledge across independent sessions (Phase 5).
+Memoria is a persistent memory infrastructure service for AI agents. It provides a FastAPI service backed by PostgreSQL with namespace-isolated memory CRUD (Phase 1), semantic search over memories using local embeddings and pgvector (Phase 2), and lifecycle management: deduplication, contradiction detection, supersession, recency- and importance-aware ranking, and consolidation (Phase 3), and context-budget optimization: token counting, multiple retrieval strategies, budget-constrained and redundancy-aware selection (Phase 4), and agent integration: an MCP server exposing memory tools and an example coding agent that keeps knowledge across independent sessions (Phase 5), and reproducible benchmarks of retrieval quality and coding-agent outcomes with and without memory (Phase 6).
 
 ## Architecture
 
@@ -15,6 +15,7 @@ Memoria is a persistent memory infrastructure service for AI agents. It provides
 | Core | `memoria.core` | Settings, domain exceptions, JSON logging |
 | Integrations | `memoria.integrations` | MCP server (`mcp_server`) and the REST client it uses (`client`) |
 | Example agent | `memoria.agent` | OpenAI-compatible and scripted models, workspace tools, tool-calling loop, `memoria-agent` CLI |
+| Benchmarks | `memoria.benchmarks` | Labelled retrieval set, multi-session coding scenarios, simulated agent, metrics, `memoria-bench` CLI |
 
 ### Design decisions
 
@@ -134,6 +135,73 @@ LLM_MODEL=gpt-4.1-mini OPENAI_API_KEY=... uv run memoria-agent --workspace ../my
 ```
 
 With Ollama, start the server with a larger context window, e.g. `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`. The default can be as small as 4,096 tokens, and Ollama silently drops the oldest messages, including the task, once a conversation outgrows it; the tool definitions alone are about 1,400 tokens. Small models (3B parameters and below) also often call tools with wrong arguments or store task progress instead of lessons.
+
+## Benchmarks
+
+`memoria-bench` runs two benchmarks and writes a JSON result plus a Markdown report to `benchmark-results/`. Each result records the git commit (with `-dirty` for uncommitted changes), embedder, token counter, model and every setting. By default both run the API in-process against `DATABASE_URL` in a new namespace, which is deleted afterwards (`--keep` keeps it).
+
+```bash
+uv run memoria-bench retrieval                    # real fastembed model
+uv run memoria-bench retrieval --embedder hash --token-counter chars --filler 2000
+uv run memoria-bench agent                        # simulated agent, memory vs no memory
+LLM_MODEL=gpt-4.1-mini OPENAI_API_KEY=... uv run memoria-bench agent --agent llm --repeats 3
+uv run memoria-bench agent --api-url http://localhost:8000   # running API, stdio memoria-mcp per session
+```
+
+### Retrieval benchmark
+
+A labelled set (`memoria/benchmarks/data/retrieval.json`) of 37 memories about a payments API and 20 paraphrased questions. It includes near-duplicates, outdated knowledge that was superseded or left active, unverified hypotheses, ages from today to a year old, and a second repository on the same topics. Each question is run through `search` (top k) and `context` (token budget) for `similarity`, `hybrid`, `hybrid` with `diversity` 0.3, and `recency`.
+
+- **Ranking:** precision@k, recall@k, MRR and nDCG@k. Near-duplicates count as one piece of knowledge, so returning both copies doesn't raise recall.
+- **Stale:** share of questions with an outdated answer in the top k.
+- **Redundant:** share of results that repeat an earlier result.
+- **Leaked:** results from the other repository (must be 0).
+- **Context:** share of relevant knowledge that fits the budget, share of included memories that are relevant, and tokens used.
+- **Latency:** p50/p95/max for create, search and context. `--filler N` adds N unrelated memories in another repository to measure latency at size.
+
+Results with fastembed `bge-small-en-v1.5`, k = 5, 150-token budget:
+
+| Config | Precision@5 | Recall@5 | MRR | nDCG@5 | Stale | Redundant | Context recall |
+|---|---|---|---|---|---|---|---|
+| similarity | 0.25 | 0.97 | 0.93 | 1.00 | 67% | 11% | 98% |
+| hybrid | 0.23 | 0.88 | 0.84 | 0.90 | 33% | 9% | 92% |
+| hybrid+diversity | 0.20 | 0.90 | 0.84 | 0.83 | 0% | 0% | 90% |
+| recency | 0.05 | 0.23 | 0.11 | 0.14 | 0% | 0% | 25% |
+
+Most questions have one relevant memory, so precision@5 can't exceed about 0.25. Pure similarity ranks best but returns outdated advice that was never superseded. Recency weighting and diversity remove it, at a small cost in ranking. Superseded memories never appear in any configuration.
+
+### Coding-agent benchmark
+
+Four multi-session scenarios (`memoria/benchmarks/scenarios.py`). Each session is a new agent session with its own MCP server on the same working copy. Later sessions need something an earlier one learned that isn't visible in the code, and hidden tests, which the agent never sees, decide success:
+
+| Scenario | Lesson from an earlier session |
+|---|---|
+| `money` | Round money half-up with `round_cents`, not built-in `round` |
+| `slugs` | `slugify` mangles accents; user-facing URLs use `slugify_v2` |
+| `timeouts` | Timeout policy changes from 30 to 5 seconds in session 2; session 3 must use the new one |
+| `errors` | Invalid input raises `InventoryError`, not `ValueError` |
+
+Each scenario also seeds unrelated memories in the same repository and the same topics in another repository. Both conditions run every scenario: `memory` (MCP memory tools) and `no-memory` (the `--no-memory` baseline).
+
+- **Outcomes:** task success (overall, for sessions that need an earlier lesson, and whole scenarios) and whether the visible tests pass.
+- **Memory use:** recall precision (share of recalled memories that carry a needed lesson), lesson recall, whether an outdated lesson was recalled, and recalled tokens.
+- **Cost:** steps, prompt and completion tokens, wall time, and memory-tool latency.
+
+`--agent simulated` (the default) is a deterministic agent for CI and for checking the harness. It codes correctly when the task or `recall` gives it every lesson it needs, and writes the plausible wrong version otherwise. It never reads the code, so it measures whether memory delivers the lessons, not how well a model rediscovers them. `--agent llm` runs a real model through the same harness.
+
+Simulated agent, fastembed:
+
+| Metric | memory | no-memory |
+|---|---|---|
+| Task success, sessions needing an earlier lesson | 100% | 0% |
+| Task success, all sessions | 100% | 56% |
+| Lesson recall | 1.00 | 0.00 |
+| Outdated lesson recalled | 0% | – |
+| Recall precision | 0.25 | – |
+| Prompt tokens per session | 8,938 | 1,842 |
+| Memory tool latency p50 / p95 | 62 / 846 ms | – |
+
+Recall precision is low because `recall` fills its 2,000-token budget with everything in a small repository, including the distractors. Most of the extra prompt tokens are the memory tool definitions, which are sent on every step. The p95 latency includes loading the embedding model on the first call.
 
 ## Local development
 

@@ -37,6 +37,7 @@ class ToolEvent:
     arguments: dict[str, Any]
     output: str
     is_error: bool
+    seconds: float = 0.0
 
 
 @dataclass
@@ -101,7 +102,9 @@ class CodingAgent:
                 result.final_message, result.finished = turn.content, True
                 break
             for call in turn.tool_calls:
+                call_started = time.perf_counter()
                 event = await self._execute(call, memory_tools)
+                event.seconds = time.perf_counter() - call_started
                 result.events.append(event)
                 if self.on_event:
                     self.on_event(event)
