@@ -74,7 +74,7 @@ Agents have limited context windows, so retrieval can be constrained by tokens, 
 
 ### Transcripts, verification and core memory
 
-Memories are notes an agent chose to write, so they can be wrong. Phase 7 keeps the record of what actually happened next to them and uses it to check them.
+Memories are notes an agent chose to write, so they can be wrong. Phase 7 keeps the record of what actually happened next to them and uses it to check them. The design follows the memory hierarchy in Anthropic's ["The components of agent memory"](#references): transcripts as ground truth, verified notes, a small injected context, and offline "dreaming" that consolidates them.
 
 - **Transcripts.** `POST /api/v1/transcripts/events` appends events to a session: the task, each tool call with its arguments and output (including test runs), and the final message. Events are numbered per session (`seq`, from 1; concurrent appends are serialised) and are never edited. `GET /api/v1/transcripts/sessions` lists sessions (filters: `repository_id`, `agent_id`, `since`), `GET /api/v1/transcripts/sessions/{session_id}` returns one in order, and `POST /api/v1/transcripts/search` is Postgres full-text search (`english` configuration, GIN index) where events matching more of the query's words rank higher, with highlighted snippets. Transcripts are namespace-scoped like memories. `memoria-agent` and the benchmark store each session's transcript.
 - **Verification and provenance.** `POST /api/v1/memories/{id}/verify` with `evidence` (e.g. "test_totals passed in session 3") sets `verified_at` and `evidence`; a verified `hypothesis` becomes a `fact` unless `memory_type` says otherwise. Create and supersede accept `evidence` and `"verified": true`. Context blocks label verified memories `- [fact, verified] ...`.
@@ -392,3 +392,7 @@ uv run pytest
 ```bash
 uv run pytest -m fastembed
 ```
+
+## References
+
+- Lance Martin, "The components of agent memory", Anthropic Engineering, November 6, 2026. The inspiration for Phase 7: transcripts, verification and provenance, core (injected) memory, dreaming, and the wrong-note, learning-curve and memory-size benchmarks.
