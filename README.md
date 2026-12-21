@@ -395,4 +395,4 @@ uv run pytest -m fastembed
 
 ## References
 
-- Lance Martin, "The components of agent memory", Anthropic Engineering, November 6, 2026. The inspiration for Phase 7: transcripts, verification and provenance, core (injected) memory, dreaming, and the wrong-note, learning-curve and memory-size benchmarks.
+- Lance Martin, ["The components of agent memory"](https://www.anthropic.com/research/components-of-agent-memory), Anthropic, November 6, 2026. The inspiration for Phase 7: transcripts, verification and provenance, core (injected) memory, dreaming, and the wrong-note, learning-curve and memory-size benchmarks.
