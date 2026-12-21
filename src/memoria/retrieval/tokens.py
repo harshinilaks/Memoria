@@ -59,4 +59,7 @@ def get_token_counter() -> TokenCounter:
 
 def render_memory(memory: Memory) -> str:
     """One line of the context block handed to an agent."""
-    return f"- [{memory.memory_type.value}] {memory.content}"
+    label = memory.memory_type.value
+    if getattr(memory, "verified_at", None) is not None:
+        label += ", verified"
+    return f"- [{label}] {memory.content}"

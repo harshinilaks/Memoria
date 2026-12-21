@@ -1,6 +1,6 @@
 # Memoria
 
-Memoria is a persistent memory infrastructure service for AI agents. It provides a FastAPI service backed by PostgreSQL with namespace-isolated memory CRUD (Phase 1), semantic search over memories using local embeddings and pgvector (Phase 2), and lifecycle management: deduplication, contradiction detection, supersession, recency- and importance-aware ranking, and consolidation (Phase 3), and context-budget optimization: token counting, multiple retrieval strategies, budget-constrained and redundancy-aware selection (Phase 4), and agent integration: an MCP server exposing memory tools and an example coding agent that keeps knowledge across independent sessions (Phase 5), and reproducible benchmarks of retrieval quality and coding-agent outcomes with and without memory (Phase 6).
+Memoria is a persistent memory infrastructure service for AI agents. It provides a FastAPI service backed by PostgreSQL with namespace-isolated memory CRUD (Phase 1), semantic search over memories using local embeddings and pgvector (Phase 2), and lifecycle management: deduplication, contradiction detection, supersession, recency- and importance-aware ranking, and consolidation (Phase 3), and context-budget optimization: token counting, multiple retrieval strategies, budget-constrained and redundancy-aware selection (Phase 4), and agent integration: an MCP server exposing memory tools and an example coding agent that keeps knowledge across independent sessions (Phase 5), and reproducible benchmarks of retrieval quality and coding-agent outcomes with and without memory (Phase 6), and memory maintenance grounded in what actually happened: searchable session transcripts, verification and provenance, optimistic version checks, a recall relevance cutoff, token-capped core memory loaded at session start, and offline "dreaming" that checks memories against transcripts (Phase 7).
 
 ## Architecture
 
@@ -9,9 +9,12 @@ Memoria is a persistent memory infrastructure service for AI agents. It provides
 | API | `memoria.api` | Routes, request/response schemas, caller identity (`dependencies.get_namespace`) |
 | Service | `memoria.memory.service` | Lifecycle rules (archive policy, access tracking), domain errors, logging |
 | Repository | `memoria.memory.repository` | Namespace-scoped SQL queries |
-| Lifecycle | `memoria.lifecycle` | Contradiction detection, duplicate classification, ranking scores, consolidation |
+| Lifecycle | `memoria.lifecycle` | Contradiction detection, duplicate classification, ranking scores, consolidation, repository-wide conflict pairs |
+| Core memory | `memoria.memory.core` | Token-capped core set per repository: selection, promotion and demotion |
+| Transcripts | `memoria.transcripts` | Append-only session events with Postgres full-text search |
+| Dreaming | `memoria.dreaming` | Offline pass: judges (rules or LLM) review transcripts, then consolidate, resolve conflicts and refresh core memory; `memoria-dream` CLI |
 | Retrieval | `memoria.retrieval` | `EmbeddingProvider` interface and providers, retrieval strategies (`MemoryRetriever`), token counting, budget-constrained selection, backfill |
-| Data model | `memoria.database.models` | `Memory` and `MemoryEmbedding` entities, enums, indexes, constraints |
+| Data model | `memoria.database.models` | `Memory`, `MemoryEmbedding` and `TranscriptEvent` entities, enums, indexes, constraints |
 | Core | `memoria.core` | Settings, domain exceptions, JSON logging |
 | Integrations | `memoria.integrations` | MCP server (`mcp_server`) and the REST client it uses (`client`) |
 | Example agent | `memoria.agent` | OpenAI-compatible and scripted models, workspace tools, tool-calling loop, `memoria-agent` CLI |
@@ -23,7 +26,7 @@ Memoria is a persistent memory infrastructure service for AI agents. It provides
 - **Namespace comes from the caller identity, not the request.** Every request acts as the configured development identity (`DEV_NAMESPACE`). Clients cannot pass a namespace; sending one in the body is rejected. **This is not a security boundary.** Real authentication and authorization must replace `get_namespace` before exposing the service to untrusted clients.
 - **DELETE archives (soft delete).** Archived memories are kept for provenance but hidden: get, update and delete return 404, and list only returns them with `status=archived`.
 - **`last_accessed_at`** is set when a memory is fetched by ID, without changing `updated_at`.
-- **Hypotheses vs facts.** `memory_type` distinguishes verified `fact`s from agent-generated `hypothesis`es so consumers can avoid treating unverified information as authoritative.
+- **Hypotheses vs facts.** `memory_type` distinguishes `fact`s from agent-generated `hypothesis`es so consumers can avoid treating unverified information as authoritative. Separately, `verified_at` and `evidence` record whether, when and how a memory was checked (see [Transcripts, verification and core memory](#transcripts-verification-and-core-memory)).
 - **Migrations only.** The app never creates tables; schema changes go through Alembic.
 
 ### Semantic retrieval
@@ -69,6 +72,34 @@ Agents have limited context windows, so retrieval can be constrained by tokens, 
 - **`POST /api/v1/memories/context`** takes the same fields as search, requires `token_budget` (up to 100,000), defaults to `top_k` 50 (up to 200) and `diversity` 0.3, and returns the selected memories plus `context`, a ready-to-paste block whose token count is at most the budget.
 - Only selected memories get `last_accessed_at` updated.
 
+### Transcripts, verification and core memory
+
+Memories are notes an agent chose to write, so they can be wrong. Phase 7 keeps the record of what actually happened next to them and uses it to check them.
+
+- **Transcripts.** `POST /api/v1/transcripts/events` appends events to a session: the task, each tool call with its arguments and output (including test runs), and the final message. Events are numbered per session (`seq`, from 1; concurrent appends are serialised) and are never edited. `GET /api/v1/transcripts/sessions` lists sessions (filters: `repository_id`, `agent_id`, `since`), `GET /api/v1/transcripts/sessions/{session_id}` returns one in order, and `POST /api/v1/transcripts/search` is Postgres full-text search (`english` configuration, GIN index) where events matching more of the query's words rank higher, with highlighted snippets. Transcripts are namespace-scoped like memories. `memoria-agent` and the benchmark store each session's transcript.
+- **Verification and provenance.** `POST /api/v1/memories/{id}/verify` with `evidence` (e.g. "test_totals passed in session 3") sets `verified_at` and `evidence`; a verified `hypothesis` becomes a `fact` unless `memory_type` says otherwise. Create and supersede accept `evidence` and `"verified": true`. Context blocks label verified memories `- [fact, verified] ...`.
+- **Optimistic version checks.** Every memory has a `version`, incremented on each change. `PATCH`, `supersede`, `verify` and `DELETE` (query parameter) accept `expected_version` and return 409 if the memory changed since it was read, so two agents (or an agent and a dream) can't silently overwrite each other. Without `expected_version` writes behave as before. Searches and recalls only bump `access_count` and `last_accessed_at`, not `version` or `updated_at`.
+- **Supersede by an existing memory.** `supersede` takes either `content` (a new replacement) or `replacement_id` (an active memory in the same repository), used to resolve a contradiction in favour of a memory that already exists.
+- **Conflicts.** `POST /api/v1/memories/conflicts` lists pairs of similar active memories in a repository that the contradiction detector flags, across memory types.
+- **Recall relevance cutoff.** Search and context accept `similarity_gap`: only memories whose similarity is within that much of the best match are kept. Unlike `min_similarity` it adapts to the query. On the retrieval benchmark with fastembed, a gap of 0.1 kept 97% of the relevant knowledge while cutting the context from 731 to 70 tokens (2,000-token budget). The MCP `recall` tool uses 0.1 by default.
+- **Core memory.** A small, token-capped set of memories per repository (`core`), loaded at the start of every session without a tool call, so agents start with the knowledge they use most. `GET /api/v1/memories/core` returns it as a context block (budget `CORE_TOKEN_BUDGET`, default 300 tokens). `POST /api/v1/memories/core/refresh` (dry run by default) recomputes it: active non-hypothesis memories with at least `CORE_MIN_USES` (default 2) uses, where uses = recalls + reinforcements + 2 if verified, most used first, within the budget. Memories already in core stay eligible and win ties, so the set is stable; ones that no longer fit are demoted. `PATCH {"core": true}` pins a memory by hand. Loading core memory doesn't count as a use, otherwise the set would only reinforce itself.
+
+### Dreaming
+
+`memoria-dream` is an offline pass over one repository's memory, meant to run between sessions (e.g. nightly or after each session). It goes through the REST API, so the usual lifecycle rules and version checks apply.
+
+1. **Review transcripts.** For each session since the last applied dream, a judge reads the transcript and the active memories and proposes changes with evidence: `supersede` a memory the transcript contradicts, `create` a lesson the session established, `verify` a memory the transcript confirms, or `archive` one that is wrong. Proposals about unknown memories or with no content are skipped. A judge is either an LLM (`--judge llm`, any OpenAI-compatible model) or deterministic code; the benchmark uses a deterministic one. Without a judge this step is skipped.
+2. **Merge duplicates** (consolidation).
+3. **Resolve contradictions.** When exactly one memory of a conflicting pair is verified, the other is superseded by it. Other pairs are reported for review.
+4. **Refresh core memory.**
+
+Without `--apply` nothing changes and the Markdown report shows what would. An applied dream stores its own transcript (agent `memoria-dream`), which marks where the next dream starts. Changes made from a transcript are verified, with the transcript session as evidence.
+
+```bash
+uv run memoria-dream --repository-id acme/shop                       # dry run, no judge
+LLM_MODEL=gpt-4.1-mini OPENAI_API_KEY=... uv run memoria-dream --repository-id acme/shop --judge llm --apply
+```
+
 ### Agent integration (MCP)
 
 `memoria-mcp` is an [MCP](https://modelcontextprotocol.io) server, so MCP clients such as Claude Code, Cursor and Claude Desktop can use Memoria with one config entry. It is a thin client of the REST API, so the API must be running; namespace scoping, deduplication, contradiction detection and budget selection all stay in the API.
@@ -82,6 +113,9 @@ Each server process is one agent session. It is configured by environment variab
 | `MEMORIA_AGENT_ID` | `mcp-agent` | Recorded on stored memories |
 | `MEMORIA_SESSION_ID` | random per process | Recorded on stored memories |
 | `MEMORIA_TOKEN_BUDGET` | `2000` | Default `recall` budget |
+| `MEMORIA_RECALL_SIMILARITY_GAP` | `0.1` | `recall` relevance cutoff (tuned for fastembed); `off` disables it |
+| `MEMORIA_RECALL_MIN_SIMILARITY` | none | Absolute similarity floor for `recall` |
+| `MEMORIA_CORE_TOKEN_BUDGET` | the API's `CORE_TOKEN_BUDGET` | Core memory budget |
 
 | Tool | API call | Returns |
 |---|---|---|
@@ -91,8 +125,12 @@ Each server process is one agent session. It is configured by environment variab
 | `supersede_memory` | `POST /memories/{id}/supersede` | Old and replacement IDs |
 | `forget_memory` | `DELETE /memories/{id}` | Confirmation (archived, not deleted) |
 | `memory_history` | `GET /memories/{id}/history` | The version chain |
+| `verify_memory` | `POST /memories/{id}/verify` | Confirmation and the memory's type |
+| `search_transcripts` | `POST /transcripts/search` | Matching events from earlier sessions of the repository, with snippets |
 
-API errors (unreachable API, 404, validation) come back as MCP tool errors the model can read and act on. The server also sends instructions telling the model to `recall` at the start of a task and to `remember` durable lessons, not task progress.
+`supersede_memory` also takes `evidence`, which marks the correction as verified.
+
+API errors (unreachable API, 404, validation) come back as MCP tool errors the model can read and act on. The server also sends instructions telling the model to `recall` at the start of a task, to `remember` durable lessons, not task progress, and to `verify_memory` what it confirms. The repository's core memory is fetched when the server starts and appended to those instructions, and is also readable as the `memoria://core` resource.
 
 Example client config (Claude Desktop / Cursor `mcpServers` format):
 
@@ -116,6 +154,7 @@ Claude Code: `claude mcp add memoria --env MEMORIA_REPOSITORY_ID=acme/shop -- uv
 
 - **Models.** It uses the OpenAI-compatible chat completions API, so the same code works with OpenAI or a local [Ollama](https://ollama.com) model. `ScriptedLLM` replays fixed tool calls for tests and the demo, with no model or key.
 - **Without memory.** `--no-memory` runs the same agent with no memory tools, as a baseline.
+- **Core memory and transcripts.** The agent adds the repository's core memory (the `memoria://core` resource) to its system prompt, and after each run stores the session's transcript in Memoria for `search_transcripts` and dreaming.
 
 | Variable | Meaning |
 |---|---|
@@ -150,7 +189,7 @@ uv run memoria-bench agent --api-url http://localhost:8000   # running API, stdi
 
 ### Retrieval benchmark
 
-A labelled set (`memoria/benchmarks/data/retrieval.json`) of 37 memories about a payments API and 20 paraphrased questions. It includes near-duplicates, outdated knowledge that was superseded or left active, unverified hypotheses, ages from today to a year old, and a second repository on the same topics. Each question is run through `search` (top k) and `context` (token budget) for `similarity`, `hybrid`, `hybrid` with `diversity` 0.3, and `recency`.
+A labelled set (`memoria/benchmarks/data/retrieval.json`) of 37 memories about a payments API and 20 paraphrased questions. It includes near-duplicates, outdated knowledge that was superseded or left active, unverified hypotheses, ages from today to a year old, and a second repository on the same topics. Each question is run through `search` (top k) and `context` (token budget) for `similarity`, `hybrid`, `hybrid` with `diversity` 0.3, the same with a `similarity_gap` of 0.1, and `recency`.
 
 - **Ranking:** precision@k, recall@k, MRR and nDCG@k. Near-duplicates count as one piece of knowledge, so returning both copies doesn't raise recall.
 - **Stale:** share of questions with an outdated answer in the top k.
@@ -166,13 +205,16 @@ Results with fastembed `bge-small-en-v1.5`, k = 5, 150-token budget:
 | similarity | 0.25 | 0.97 | 0.93 | 1.00 | 67% | 11% | 98% |
 | hybrid | 0.23 | 0.88 | 0.84 | 0.90 | 33% | 9% | 92% |
 | hybrid+diversity | 0.20 | 0.90 | 0.84 | 0.83 | 0% | 0% | 90% |
+| hybrid+diversity+gap | 0.24 | 0.97 | 0.88 | 0.93 | 67% | 6% | 98% |
 | recency | 0.05 | 0.23 | 0.11 | 0.14 | 0% | 0% | 25% |
 
 Most questions have one relevant memory, so precision@5 can't exceed about 0.25. Pure similarity ranks best but returns outdated advice that was never superseded. Recency weighting and diversity remove it, at a small cost in ranking. Superseded memories never appear in any configuration.
 
+The relevance cutoff (`+gap`) is the best context selector: 98% of relevant knowledge with 63% of the included memories relevant (17% without it), in 64 tokens instead of 141. Its stale rate goes back to 67% because the cutoff leaves fewer candidates, so the outdated version that diversity had pushed out of the top 5 fills a slot again (ranked below the current one). The fix for outdated knowledge is to supersede it, which is what dreaming does.
+
 ### Coding-agent benchmark
 
-Four multi-session scenarios (`memoria/benchmarks/scenarios.py`). Each session is a new agent session with its own MCP server on the same working copy. Later sessions need something an earlier one learned that isn't visible in the code, and hidden tests, which the agent never sees, decide success:
+Six multi-session scenarios (`memoria/benchmarks/scenarios.py`). Each session is a new agent session with its own MCP server on the same working copy. Later sessions need something an earlier one learned that isn't visible in the code, and hidden tests, which the agent never sees, decide success:
 
 | Scenario | Lesson from an earlier session |
 |---|---|
@@ -180,28 +222,41 @@ Four multi-session scenarios (`memoria/benchmarks/scenarios.py`). Each session i
 | `slugs` | `slugify` mangles accents; user-facing URLs use `slugify_v2` |
 | `timeouts` | Timeout policy changes from 30 to 5 seconds in session 2; session 3 must use the new one |
 | `errors` | Invalid input raises `InventoryError`, not `ValueError` |
+| `units` | **Wrong note:** memory says `Item.weight` is in kilograms. Session 1 fails a test that shows it is grams, then fixes the code, but the note stays. Only the transcript has the truth |
+| `registry` | **Learning curve:** 10 sessions; odd sessions each learn one service's error-code prefix, even sessions need the one learned just before |
 
-Each scenario also seeds unrelated memories in the same repository and the same topics in another repository. Both conditions run every scenario: `memory` (MCP memory tools) and `no-memory` (the `--no-memory` baseline).
+Each scenario also seeds unrelated memories in the same repository and the same topics in another repository; `--filler N` adds N more unrelated memories to the repository to measure memory size against performance. Every scenario runs under four conditions:
+
+- `memory`: MCP memory tools (search via `recall`).
+- `memory+dream`: the same, plus a dream after each session, with a deterministic judge that only acts on transcript evidence.
+- `core-only`: dreams, and only the core memory in the system prompt; no `recall` or `search_memories`.
+- `no-memory`: the `--no-memory` baseline.
 
 - **Outcomes:** task success (overall, for sessions that need an earlier lesson, and whole scenarios) and whether the visible tests pass.
-- **Memory use:** recall precision (share of recalled memories that carry a needed lesson), lesson recall, whether an outdated lesson was recalled, and recalled tokens.
+- **Memory use:** memory precision (share of delivered memories, from `recall` and core memory, that carry a needed lesson), lesson recall, whether an outdated lesson was delivered, and delivered tokens.
+- **Memory size:** memories stored and their tokens, core memory tokens, and changes made by dreams.
+- **Learning curve:** success per session for scenarios with 5 or more sessions.
 - **Cost:** steps, prompt and completion tokens, wall time, and memory-tool latency.
 
 `--agent simulated` (the default) is a deterministic agent for CI and for checking the harness. It codes correctly when the task or `recall` gives it every lesson it needs, and writes the plausible wrong version otherwise. It never reads the code, so it measures whether memory delivers the lessons, not how well a model rediscovers them. `--agent llm` runs a real model through the same harness.
 
-Simulated agent, fastembed:
+Simulated agent, fastembed, 1 repeat:
 
-| Metric | memory | no-memory |
-|---|---|---|
-| Task success, sessions needing an earlier lesson | 100% | 0% |
-| Task success, all sessions | 100% | 56% |
-| Lesson recall | 1.00 | 0.00 |
-| Outdated lesson recalled | 0% | – |
-| Recall precision | 0.25 | – |
-| Prompt tokens per session | 8,938 | 1,842 |
-| Memory tool latency p50 / p95 | 62 / 846 ms | – |
+| Metric | memory | memory+dream | core-only | no-memory |
+|---|---|---|---|---|
+| Task success, sessions needing an earlier lesson | 90% | 100% | 90% | 0% |
+| Task success, all sessions | 95% | 100% | 95% | 52% |
+| Lesson recall | 0.90 | 1.00 | 0.97 | 0.00 |
+| Outdated lesson delivered | 50% | 0% | 0% | – |
+| Memory precision | 0.44 | 0.32 | 0.24 | – |
+| Memory tokens delivered per session | 96 | 242 | 144 | 0 |
+| Prompt tokens per session | 10,526 | 11,078 | 5,594 | 1,885 |
+| Memory tool latency p50 / p95 | 61 / 135 ms | 56 / 130 ms | 38 / 92 ms | – |
 
-Recall precision is low because `recall` fills its 2,000-token budget with everything in a small repository, including the distractors. Most of the extra prompt tokens are the memory tool definitions, which are sent on every step. The p95 latency includes loading the embedding model on the first call.
+- **Wrong note (`units`).** With search alone the agent recalls "kilograms" and fails. The dream reads session 1's failing test, supersedes the note with the grams rule (verified, with the transcript as evidence), and both dream conditions pass.
+- **Learning curve (`registry`).** Every memory condition passes all 10 sessions except core-only on session 10: the 10th memory no longer fits core memory's 300-token budget, so one lesson is left out. no-memory fails every session that needs an earlier lesson.
+- **Memory size.** With `--filler 200` (about 206 memories, 4,600 tokens in the repository), memory and memory+dream are unchanged (90% and 100% on sessions needing a lesson), but core-only drops to 60%: core memory holds the most-used memories, and a small budget can't cover a large repository. Core memory works as a starting point, with search for the rest, not as a replacement for it.
+- **Cost.** Most of the extra prompt tokens are the memory tool definitions, sent on every step; core-only needs fewer tools and steps, so it costs about half as much as search.
 
 ## Local development
 
@@ -284,6 +339,29 @@ curl -X POST http://localhost:8000/api/v1/memories/search \
 curl -X POST http://localhost:8000/api/v1/memories/context \
   -H "Content-Type: application/json" \
   -d '{"query": "how do users log in?", "repository_id": "memoria", "token_budget": 500}'
+
+# Verify a memory (a hypothesis becomes a fact); 409 if it changed since version 2
+curl -X POST http://localhost:8000/api/v1/memories/<memory_id>/verify \
+  -H "Content-Type: application/json" \
+  -d '{"evidence": "test_checkout passed in session s3", "expected_version": 2}'
+
+# Core memory for a repository, and a dry-run refresh
+curl "http://localhost:8000/api/v1/memories/core?repository_id=memoria"
+curl -X POST http://localhost:8000/api/v1/memories/core/refresh \
+  -H "Content-Type: application/json" -d '{"repository_id": "memoria"}'
+
+# Context with a relevance cutoff
+curl -X POST http://localhost:8000/api/v1/memories/context \
+  -H "Content-Type: application/json" \
+  -d '{"query": "how do users log in?", "repository_id": "memoria", "token_budget": 500, "similarity_gap": 0.1}'
+
+# Append transcript events, then search them
+curl -X POST http://localhost:8000/api/v1/transcripts/events \
+  -H "Content-Type: application/json" \
+  -d '{"session_id": "s3", "agent_id": "agent-1", "repository_id": "memoria",
+       "events": [{"kind": "tool", "name": "run_tests", "content": "1 failed: expected 1500 grams", "is_error": true}]}'
+curl -X POST http://localhost:8000/api/v1/transcripts/search \
+  -H "Content-Type: application/json" -d '{"query": "grams", "repository_id": "memoria"}'
 
 # Health (includes a database check; returns 503 if the database is unreachable)
 curl http://localhost:8000/health

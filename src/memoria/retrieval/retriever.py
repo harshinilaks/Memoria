@@ -90,6 +90,7 @@ class MemoryRetriever:
         strategy: RetrievalStrategy = RetrievalStrategy.HYBRID,
         diversity: float = 0.0,
         token_budget: int | None = None,
+        similarity_gap: float | None = None,
     ) -> RetrievalResult:
         if query is None and strategy is not RetrievalStrategy.RECENCY:
             raise ValueError(f"strategy '{strategy.value}' requires a query")
@@ -126,6 +127,9 @@ class MemoryRetriever:
                 if diversity
                 else {}
             )
+
+        if similarity_gap is not None and query_vector is not None:
+            pairs = _within_gap(pairs, similarity_gap)
 
         now = datetime.now(timezone.utc)
         candidates = []
@@ -165,6 +169,18 @@ class MemoryRetriever:
         return RetrievalResult(results, selection.total_tokens, selection.omitted_for_budget)
 
 
+def _within_gap(
+    pairs: "list[tuple[Memory, float | None]]", gap: float
+) -> "list[tuple[Memory, float | None]]":
+    """Keep candidates whose similarity is within `gap` of the best one. Unlike a fixed
+    threshold, this adapts to how strongly the query matches anything at all."""
+    similarities = [s for _, s in pairs if s is not None]
+    if not similarities:
+        return pairs
+    floor = max(similarities) - gap
+    return [(m, s) for m, s in pairs if s is not None and s >= floor]
+
+
 def _relevance(strategy: RetrievalStrategy, breakdown: ScoreBreakdown) -> float:
     if strategy is RetrievalStrategy.SIMILARITY:
         return breakdown.similarity
@@ -182,4 +198,8 @@ def _cosine(a: np.ndarray | None, b: Sequence[float] | None) -> float | None:
 
 
 def render_context(results: list[RetrievedMemory]) -> str:
-    return "\n".join(render_memory(r.memory) for r in results)
+    return render_memories([r.memory for r in results])
+
+
+def render_memories(memories: Sequence[Memory]) -> str:
+    return "\n".join(render_memory(m) for m in memories)

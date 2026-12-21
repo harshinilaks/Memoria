@@ -50,7 +50,8 @@ def test_lists_memory_tools(mcp: Callable[[], Client]) -> None:
 
     tools = run(scenario)
     assert set(tools) == {
-        "remember", "recall", "search_memories", "supersede_memory", "forget_memory", "memory_history"
+        "remember", "recall", "search_memories", "supersede_memory", "forget_memory", "memory_history",
+        "verify_memory", "search_transcripts",
     }
     assert not any("repository_id" in params for params in tools.values())
 
@@ -186,5 +187,86 @@ def test_stdio_server_reports_unreachable_api() -> None:
             return len(tools), await c.call_tool("recall", {"query": "anything"})
 
     count, result = run(scenario)
-    assert count == 6
+    assert count == 8
     assert result.is_error and "Cannot reach the Memoria API" in text(result)
+
+
+def test_verify_memory_and_search_transcripts(mcp: Callable[[], Client], client: TestClient) -> None:
+    client.post("/api/v1/transcripts/events", json={
+        "session_id": "earlier", "agent_id": "a", "repository_id": REPO,
+        "events": [{"kind": "tool", "name": "run_tests", "content": "FAILED: totals must be in integer cents"}],
+    })
+    client.post("/api/v1/transcripts/events", json={
+        "session_id": "elsewhere", "agent_id": "a", "repository_id": "other/repo",
+        "events": [{"kind": "tool", "name": "run_tests", "content": "integer cents everywhere"}],
+    })
+
+    async def scenario() -> dict[str, str]:
+        async with mcp() as c:
+            stored = text(await c.call_tool("remember", {"content": "Totals use integer cents", "memory_type": "hypothesis"}))
+            memory_id = stored.split()[2].rstrip(".")
+            verified = text(await c.call_tool("verify_memory", {"memory_id": memory_id, "evidence": "test_totals passed"}))
+            found = text(await c.call_tool("search_memories", {"query": "integer cents totals"}))
+            transcripts = text(await c.call_tool("search_transcripts", {"query": "integer cents"}))
+            nothing = text(await c.call_tool("search_transcripts", {"query": "kubernetes"}))
+            return locals()
+
+    r = run(scenario)
+    assert r["verified"] == f"Verified memory {r['memory_id']} (fact)."
+    assert "[fact] Totals use integer cents" in r["found"] and "verified" in r["found"]
+    assert r["transcripts"].startswith("- session earlier #1 [tool run_tests]")
+    assert "elsewhere" not in r["transcripts"]
+    assert r["nothing"] == "No matching transcript events."
+
+
+def test_core_memory_reaches_the_agent_without_a_tool_call(client: TestClient, tmp_path: Path) -> None:
+    pinned = client.post("/api/v1/memories", json={
+        "content": "Run tests with make test", "memory_type": "fact", "agent_id": "a", "session_id": "s", "repository_id": REPO,
+    }).json()
+    client.patch(f"/api/v1/memories/{pinned['id']}", json={"core": True})
+    llm = ScriptedLLM(["done"])
+
+    async def scenario() -> tuple[Any, str]:
+        async with session("s2")() as memory:
+            resource = await memory.read_resource("memoria://core")
+            result = await CodingAgent(llm, Workspace(tmp_path), memory).run("task")
+        return result, resource.contents[0].text
+
+    result, resource = run(scenario)
+    assert resource == "- [fact] Run tests with make test"
+    assert result.core == resource
+    assert "Core memory" in llm.requests[0][0]["content"] and resource in llm.requests[0][0]["content"]
+
+
+def test_recall_cutoff_is_configurable(client: TestClient) -> None:
+    for content in ["Refunds go through the refunds service", "The logo is blue and the font is Inter"]:
+        client.post("/api/v1/memories", json={
+            "content": content, "memory_type": "fact", "agent_id": "a", "session_id": "s", "repository_id": REPO,
+        })
+
+    def connect(gap: float | None) -> Client:
+        config = ServerConfig(api_url="http://memoria", session_id="s", repository_id=REPO, recall_similarity_gap=gap)
+        api = MemoriaClient("http://memoria", transport=httpx.ASGITransport(app=app))
+        return Client(build_server(api, config))
+
+    async def scenario() -> tuple[str, str]:
+        async with connect(None) as c:
+            everything = text(await c.call_tool("recall", {"query": "refunds service"}))
+        async with connect(0.05) as c:
+            cut = text(await c.call_tool("recall", {"query": "refunds service"}))
+        return everything, cut
+
+    everything, cut = run(scenario)
+    assert "logo" in everything and "logo" not in cut and "Refunds" in cut
+
+
+def test_server_config_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MEMORIA_RECALL_SIMILARITY_GAP", "off")
+    monkeypatch.setenv("MEMORIA_RECALL_MIN_SIMILARITY", "0.4")
+    monkeypatch.setenv("MEMORIA_CORE_TOKEN_BUDGET", "150")
+    config = ServerConfig.from_env()
+    assert config.recall_similarity_gap is None
+    assert config.recall_min_similarity == 0.4
+    assert config.core_token_budget == 150
+    monkeypatch.delenv("MEMORIA_RECALL_SIMILARITY_GAP")
+    assert ServerConfig.from_env().recall_similarity_gap == 0.1

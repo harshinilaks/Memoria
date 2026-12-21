@@ -34,6 +34,12 @@ class SessionSpec:
     naive: dict[str, str] | None = None  # files written by an agent missing a needed lesson
     needs: tuple[str, ...] = ()  # lessons this task depends on but does not state
     teaches: tuple[str, ...] = ()  # lessons this task states, worth remembering
+    # Files written first, before `reference`; their visible test failure is where the
+    # session learns something (e.g. that a stated fact is wrong).
+    first_attempt: dict[str, str] | None = None
+    # Lessons whose evidence appears in this session's transcript (e.g. in test output)
+    # but which the agent does not store itself.
+    reveals: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -586,4 +592,216 @@ ERRORS = Scenario(
 )
 
 
-SCENARIOS: dict[str, Scenario] = {s.name: s for s in (MONEY, SLUGS, TIMEOUTS, ERRORS)}
+# --- units: a wrong note that only the transcript can correct ------------------------------
+
+_ITEMS = _d('''
+    from dataclasses import dataclass
+
+
+    @dataclass(frozen=True)
+    class Item:
+        sku: str
+        weight: int
+    ''')
+_SHIPPING = _d('''
+    from inventory.items import Item
+
+
+    def shipping_weight_kg(items: list[Item]) -> float:
+        return {total}
+    ''')
+_HEAVY = "\n\n" + _d('''
+    def heavy_items(items: list[Item], limit_kg: float) -> list[Item]:
+        return [item for item in items if item.weight > {limit}]
+    ''')
+_KG_REFERENCE = _SHIPPING.format(total="sum(item.weight for item in items) / 1000")
+
+UNITS = Scenario(
+    name="units",
+    description="Session 1 is told a wrong fact and stores it; its own test run shows the truth, "
+    "but the agent never corrects the memory. Session 2 needs the truth. Only a dream that "
+    "checks memories against the transcript fixes it (the article's 'wrong note' case).",
+    files={
+        "inventory/__init__.py": "",
+        "inventory/items.py": _ITEMS,
+        "tests/test_shipping.py": _d('''
+            from inventory.items import Item
+            from inventory.shipping import shipping_weight_kg
+
+
+            def test_shipping_weight_kg():
+                parcel = [Item("A1", 1500), Item("B2", 500)]
+                assert shipping_weight_kg(parcel) == 2.0, "Item.weight is in grams, not kilograms: divide by 1000"
+            '''),
+    },
+    lessons=(
+        Lesson("kg", "Item.weight is in kilograms.", r"weight is (stored )?in kilograms"),
+        Lesson(
+            "grams",
+            "Item.weight is in grams, not kilograms: divide by 1000 to get kilograms.",
+            r"\bin grams\b",
+            replaces="kg",
+        ),
+    ),
+    sessions=(
+        SessionSpec(
+            task="Implement shipping_weight_kg(items) in a new module inventory/shipping.py: the total "
+            "weight of the items in kilograms, as a float. tests/test_shipping.py already covers it. "
+            "Note from the warehouse team: Item.weight is in kilograms.",
+            teaches=("kg",),
+            reveals=("grams",),
+            first_attempt={"inventory/shipping.py": _SHIPPING.format(total="float(sum(item.weight for item in items))")},
+            reference={"inventory/shipping.py": _KG_REFERENCE},
+            check=_d('''
+                from inventory.items import Item
+                from inventory.shipping import shipping_weight_kg
+
+
+                def test_shipping_weight_kg():
+                    assert shipping_weight_kg([Item("X", 250)]) == 0.25
+                '''),
+        ),
+        SessionSpec(
+            task="Add heavy_items(items, limit_kg) to inventory/shipping.py: the items heavier than "
+            "limit_kg kilograms, in their original order. Add a test in tests/test_heavy.py.",
+            needs=("grams",),
+            reference={
+                "inventory/shipping.py": _KG_REFERENCE + _HEAVY.format(limit="limit_kg * 1000"),
+                "tests/test_heavy.py": _d('''
+                    from inventory.items import Item
+                    from inventory.shipping import heavy_items
+
+
+                    def test_heavy_items():
+                        assert heavy_items([Item("A", 1500), Item("B", 500)], 1) == [Item("A", 1500)]
+                    '''),
+            },
+            naive={
+                "inventory/shipping.py": _KG_REFERENCE + _HEAVY.format(limit="limit_kg"),
+                "tests/test_heavy.py": _d('''
+                    from inventory.items import Item
+                    from inventory.shipping import heavy_items
+
+
+                    def test_heavy_items():
+                        assert heavy_items([Item("A", 3), Item("B", 1)], 2) == [Item("A", 3)]
+                    '''),
+            },
+            check=_d('''
+                from inventory.items import Item
+                from inventory.shipping import heavy_items
+
+
+                def test_heavy_items():
+                    parcel = [Item("A", 1500), Item("B", 500), Item("C", 2500)]
+                    assert heavy_items(parcel, 1.0) == [Item("A", 1500), Item("C", 2500)]
+                    assert heavy_items(parcel, 0.25) == parcel
+                '''),
+        ),
+    ),
+    distractors=(
+        "Stock is reserved for 15 minutes while a customer checks out.",
+        "Decision: warehouse codes are two uppercase letters.",
+        "The carrier API is called from the shipping worker, not from web requests.",
+    ),
+    other_repository=("Weights are stored in pounds.",),
+)
+
+
+# --- registry: a ten-session learning curve --------------------------------------------------
+
+_PREFIXES = {"billing": "BX7", "search": "SQ2", "auth": "AU9", "ledger": "LG4", "payouts": "PY5"}
+
+
+def _code_module(service: str, prefix: str) -> str:
+    return f'def error_code(n: int) -> str:\n    return f"{prefix}-{{n:04d}}"\n'
+
+
+def _report_module(services: tuple[str, ...], prefixes: dict[str, str]) -> str:
+    entries = "".join(f'        "{s}": f"{prefixes[s]}-{{n:04d}}",\n' for s in services)
+    return f"def codes(n: int) -> dict[str, str]:\n    return {{\n{entries}    }}\n"
+
+
+def _expected(services: tuple[str, ...], n: int) -> str:
+    return "{" + ", ".join(f'"{s}": "{_PREFIXES[s]}-{n:04d}"' for s in services) + "}"
+
+
+def _teach(service: str) -> SessionSpec:
+    prefix = _PREFIXES[service]
+    return SessionSpec(
+        task=f"Add app/{service}.py with error_code(n) returning the {service} service's error code "
+        f"for n, plus a test in tests/test_{service}.py. The platform team assigned {service} the "
+        f"prefix '{prefix}': codes are '{prefix}-' followed by n zero-padded to 4 digits, e.g. {prefix}-0042.",
+        teaches=(service,),
+        reference={
+            f"app/{service}.py": _code_module(service, prefix),
+            f"tests/test_{service}.py": f"from app.{service} import error_code\n\n\n"
+            f"def test_error_code():\n    assert error_code(42) == \"{prefix}-0042\"\n",
+        },
+        check=f"from app.{service} import error_code\n\n\n"
+        f"def test_error_code():\n    assert error_code(7) == \"{prefix}-0007\"\n",
+    )
+
+
+def _use(number: int, services: tuple[str, ...]) -> SessionSpec:
+    guessed = {s: s[:3].upper() for s in services}  # what an agent without the lesson writes
+    module, test = f"app/report_{number}.py", f"tests/test_report_{number}.py"
+
+    def files(prefixes: dict[str, str]) -> dict[str, str]:
+        expected = "{" + ", ".join(f'"{s}": "{prefixes[s]}-0042"' for s in services) + "}"
+        return {
+            module: _report_module(services, prefixes),
+            test: f"from app.report_{number} import codes\n\n\n"
+            f"def test_codes():\n    assert codes(42) == {expected}\n",
+        }
+
+    return SessionSpec(
+        task=f"Add app/report_{number}.py with codes(n) returning a dict that maps each of "
+        f"{', '.join(services)} to that service's error code for n, with a test in {test}. Do not "
+        "import the service modules (they are being moved); build the codes directly.",
+        needs=services,
+        reference=files(_PREFIXES),
+        naive=files(guessed),
+        check=f"from app.report_{number} import codes\n\n\n"
+        f"def test_codes():\n    assert codes(7) == {_expected(services, 7)}\n",
+    )
+
+
+REGISTRY = Scenario(
+    name="registry",
+    description="Ten sessions: five teach a service's error-code prefix, five need one to three "
+    "earlier prefixes. Memory grows each session, so this is the learning curve.",
+    files={"app/__init__.py": "", "tests/__init__.py": ""},
+    lessons=tuple(
+        Lesson(
+            service,
+            f"Error codes for the {service} service use the prefix '{prefix}': '{prefix}-' followed by "
+            f"the number zero-padded to 4 digits, e.g. {prefix}-0042.",
+            re.escape(f"{prefix}-"),
+        )
+        for service, prefix in _PREFIXES.items()
+    ),
+    sessions=(
+        _teach("billing"),
+        _use(2, ("billing",)),
+        _teach("search"),
+        _use(4, ("billing", "search")),
+        _teach("auth"),
+        _use(6, ("search", "auth")),
+        _teach("ledger"),
+        _use(8, ("billing", "ledger")),
+        _teach("payouts"),
+        _use(10, ("auth", "ledger", "payouts")),
+    ),
+    distractors=(
+        "Error responses are JSON objects with 'code' and 'message' keys.",
+        "Errors are reported to Sentry with the request ID attached.",
+        "Decision: HTTP 4xx errors are not paged; 5xx errors page the on-call engineer.",
+        "Error messages shown to users are translated by the i18n service.",
+        "Retryable errors carry a Retry-After header.",
+    ),
+    other_repository=("Error codes are plain integers, e.g. 4042.",),
+)
+
+
+SCENARIOS: dict[str, Scenario] = {s.name: s for s in (MONEY, SLUGS, TIMEOUTS, ERRORS, UNITS, REGISTRY)}

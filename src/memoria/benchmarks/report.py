@@ -89,10 +89,14 @@ def agent_markdown(result: dict[str, Any]) -> str:
         ("Task success (sessions that need an earlier lesson)", "dependent_success_rate", _pct),
         ("Scenarios with every session passing", "scenario_success_rate", _pct),
         ("Visible tests pass", "visible_tests_pass_rate", _pct),
-        ("Recall precision (needed lessons / recalled memories)", "recall_precision", _num),
-        ("Lesson recall (needed lessons recalled)", "lesson_recall", _num),
-        ("Outdated lesson recalled", "stale_recall_rate", _pct),
-        ("Mean recalled tokens", "mean_recalled_tokens", lambda v: _num(v, 0)),
+        ("Memory precision (needed lessons / memories delivered)", "recall_precision", _num),
+        ("Lesson recall (needed lessons delivered)", "lesson_recall", _num),
+        ("Outdated lesson delivered", "stale_recall_rate", _pct),
+        ("Mean memory tokens delivered", "mean_recalled_tokens", lambda v: _num(v, 0)),
+        ("Mean memories stored", "mean_memory_count", lambda v: _num(v, 1)),
+        ("Mean tokens of all stored memories", "mean_memory_tokens", lambda v: _num(v, 0)),
+        ("Mean core memory tokens", "mean_core_tokens", lambda v: _num(v, 0)),
+        ("Memory changes made by dreams", "dream_changes", lambda v: str(v)),
         ("Mean steps per session", "mean_steps", lambda v: _num(v, 1)),
         ("Mean prompt tokens per session", "mean_prompt_tokens", lambda v: _num(v, 0)),
         ("Mean completion tokens per session", "mean_completion_tokens", lambda v: _num(v, 0)),
@@ -100,7 +104,7 @@ def agent_markdown(result: dict[str, Any]) -> str:
     ]
     table = _table(
         ["Metric", *conditions],
-        [[label, *(fmt(conditions[c][key]) for c in conditions)] for label, key, fmt in rows]
+        [[label, *(fmt(conditions[c].get(key)) for c in conditions)] for label, key, fmt in rows]
         + [[f"Memory tool latency {p} (ms)", *(_num(conditions[c]["memory_tool_latency"][f"{p}_ms"], 1) for c in conditions)]
            for p in ("p50", "p95")],
     )
@@ -117,18 +121,54 @@ def agent_markdown(result: dict[str, Any]) -> str:
         "# Coding-agent benchmark",
         "",
         f"Agent `{result.get('run', {}).get('agent', '?')}`, scenarios {', '.join(s['scenarios'])}, "
-        f"{s['repeats']} repeat(s), max {s['max_steps']} steps, token counter `{s['token_counter']}`.",
+        f"{s['repeats']} repeat(s), max {s['max_steps']} steps, token counter `{s['token_counter']}`, "
+        f"{s.get('filler', 0)} filler memories, dream judge `{s.get('judge')}`.",
         "",
         _run_line(result),
         "",
+        "Memory delivered = `recall` output plus core memory. Memory size is measured after each "
+        "session (and its dream); no-memory stores nothing.",
+        "",
         table,
         "",
+        *learning_curves(result),
         "## Sessions",
         "",
         "`*` marks sessions whose task depends on a lesson from an earlier session.",
         "",
         per_session,
     ]) + "\n"
+
+
+def learning_curves(result: dict[str, Any], min_sessions: int = 5) -> list[str]:
+    """Per-session success by condition for scenarios with at least `min_sessions` sessions."""
+    out: list[str] = []
+    for scenario in result["settings"]["scenarios"]:
+        sessions = [x for x in result["sessions"] if x["scenario"] == scenario]
+        numbers = sorted({x["session"] for x in sessions})
+        if len(numbers) < min_sessions:
+            continue
+        conditions = list(dict.fromkeys(x["condition"] for x in sessions))
+
+        def cell(number: int, condition: str) -> str:
+            runs = [x for x in sessions if x["session"] == number and x["condition"] == condition]
+            stored = [x["memory_count"] for x in runs if x.get("memory_count") is not None]
+            text = _pct(sum(x["success"] for x in runs) / len(runs)) if runs else "-"
+            return text + (f" ({sum(stored) / len(stored):.0f} mem)" if stored else "")
+
+        depends = {x["session"]: x["depends_on_memory"] for x in sessions}
+        out += [
+            f"## Learning curve: {scenario}",
+            "",
+            "Success per session, with the number of memories stored after it.",
+            "",
+            _table(
+                ["Session", *conditions],
+                [[str(n) + (" *" if depends[n] else ""), *(cell(n, c) for c in conditions)] for n in numbers],
+            ),
+            "",
+        ]
+    return out
 
 
 def write_result(result: dict[str, Any], out_dir: Path) -> tuple[Path, Path]:

@@ -18,7 +18,9 @@ from mcp import Client, StdioServerParameters
 
 from memoria.agent.llm import LLM, OpenAICompatibleLLM
 from memoria.agent.loop import AgentResult, CodingAgent, ToolEvent
+from memoria.agent.transcript import record_transcript
 from memoria.agent.workspace import Workspace
+from memoria.integrations.client import MemoriaAPIError, MemoriaClient
 
 
 def memory_server(api_url: str, repository_id: str | None, session_id: str, agent_id: str) -> StdioServerParameters:
@@ -46,19 +48,29 @@ async def run_session(
     agent_id: str = "memoria-agent",
     use_memory: bool = True,
     verbose: bool = True,
+    record: bool = True,
 ) -> AgentResult:
+    """With memory, the session's transcript is stored in Memoria afterwards (`record`)."""
+    api_url = api_url or os.environ.get("MEMORIA_API_URL", "http://localhost:8000")
+    session_id = session_id or f"agent-{uuid.uuid4().hex[:12]}"
     async with AsyncExitStack() as stack:
         memory = None
         if use_memory:
-            params = memory_server(
-                api_url or os.environ.get("MEMORIA_API_URL", "http://localhost:8000"),
-                repository_id,
-                session_id or f"agent-{uuid.uuid4().hex[:12]}",
-                agent_id,
-            )
+            params = memory_server(api_url, repository_id, session_id, agent_id)
             memory = await stack.enter_async_context(Client(params))
         agent = CodingAgent(llm, Workspace(workspace), memory, on_event=print_event if verbose else None)
-        return await agent.run(task)
+        result = await agent.run(task)
+    if use_memory and record:
+        api = MemoriaClient(api_url)
+        try:
+            await record_transcript(
+                api, task, result, session_id=session_id, agent_id=agent_id, repository_id=repository_id
+            )
+        except MemoriaAPIError as exc:
+            print(f"Could not store the transcript: {exc}", file=sys.stderr)
+        finally:
+            await api.aclose()
+    return result
 
 
 def main() -> None:

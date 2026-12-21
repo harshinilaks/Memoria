@@ -127,3 +127,44 @@ def test_simulated_agent_supersedes_outdated_policy() -> None:
 def test_cli_rejects_unknown_scenario() -> None:
     with pytest.raises(SystemExit, match="Unknown scenarios: nope"):
         main(["agent", "--scenarios", "nope"])
+
+
+def test_simulated_agent_retries_after_a_failing_first_attempt() -> None:
+    units = SCENARIOS["units"]
+    spec = units.sessions[0]
+    steps = _drive(SimulatedAgent(units, 0), WORKSPACE_TOOLS, {})
+    assert {a["path"]: a["content"] for _, a in steps[0]} == spec.first_attempt
+    assert [n for n, _ in steps[1]] == ["run_tests"]
+    assert {a["path"]: a["content"] for _, a in steps[2]} == spec.reference
+    assert [n for n, _ in steps[3]] == ["run_tests"]
+
+
+def test_simulated_agent_uses_core_memory_from_the_system_prompt() -> None:
+    from memoria.agent.loop import CORE_PROMPT
+
+    units = SCENARIOS["units"]
+    agent = SimulatedAgent(units, 1)
+    core = CORE_PROMPT.format(core="- [fact] " + units.lessons[1].text)
+    schemas = [{"type": "function", "function": {"name": t}} for t in WORKSPACE_TOOLS + ["remember"]]
+    turn = agent.complete([{"role": "system", "content": "sys" + core}, {"role": "user", "content": "t"}], schemas)
+    assert {c.arguments["path"]: c.arguments["content"] for c in turn.tool_calls} == units.sessions[1].reference
+
+
+def test_scenario_judge_supersedes_a_note_the_transcript_contradicts() -> None:
+    from memoria.benchmarks.agent import ScenarioJudge
+
+    units = SCENARIOS["units"]
+    events = [
+        {"seq": 1, "kind": "task", "name": None, "content": units.sessions[0].task},
+        {"seq": 2, "kind": "tool", "name": "remember", "content": "Item.weight is in kilograms."},
+        {"seq": 3, "kind": "tool", "name": "run_tests", "content": "AssertionError: Item.weight is in grams, not kg"},
+    ]
+    memories = [
+        {"id": "m1", "content": "Item.weight is in kilograms."},
+        {"id": "m2", "content": "Stock is reserved for 15 minutes."},
+    ]
+    [proposal] = ScenarioJudge(units).review(events, memories)
+    assert (proposal.action, proposal.memory_id, proposal.content) == ("supersede", "m1", units.lessons[1].text)
+    assert proposal.evidence and proposal.evidence.startswith("#3 run_tests")
+    # Only memory-tool calls mention grams: no evidence.
+    assert ScenarioJudge(units).review(events[:2], memories) == []

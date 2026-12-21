@@ -99,12 +99,14 @@ class RetrievalConfig:
     name: str
     strategy: str
     diversity: float = 0.0
+    similarity_gap: float | None = None
 
 
 DEFAULT_CONFIGS = (
     RetrievalConfig("similarity", "similarity"),
     RetrievalConfig("hybrid", "hybrid"),
     RetrievalConfig("hybrid+diversity", "hybrid", 0.3),
+    RetrievalConfig("hybrid+diversity+gap", "hybrid", 0.3, 0.1),
     RetrievalConfig("recency", "recency"),
 )
 
@@ -226,6 +228,8 @@ def run_retrieval_benchmark(
                     "diversity": config.diversity,
                     "repository_id": dataset.repository,
                 }
+                if config.similarity_gap is not None:
+                    body["similarity_gap"] = config.similarity_gap
                 search, took = _timed(http, "POST", f"{API}/search", body | {"top_k": k})
                 search_seconds.append(took)
                 context, took = _timed(http, "POST", f"{API}/context", body | {"token_budget": token_budget})
@@ -261,6 +265,7 @@ def run_retrieval_benchmark(
             "name": config.name,
             "strategy": config.strategy,
             "diversity": config.diversity,
+            "similarity_gap": config.similarity_gap,
             "precision_at_k": mean([q["precision_at_k"] for q in per_query]),
             "recall_at_k": mean([q["recall_at_k"] for q in per_query]),
             "mrr": mean([q["mrr"] for q in per_query]),

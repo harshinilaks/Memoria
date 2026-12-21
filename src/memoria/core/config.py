@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     recency_half_life_days: float = Field(default=30.0, gt=0.0)
     reinforcement_importance_boost: float = Field(default=0.05, ge=0.0, le=1.0)
 
+    # Core memory: a small set loaded into every session of a repository.
+    core_token_budget: int = Field(default=300, ge=1)
+    core_min_uses: int = Field(default=2, ge=0)
+
     log_level: str = "INFO"
 
 

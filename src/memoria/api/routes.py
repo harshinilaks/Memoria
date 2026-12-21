@@ -5,13 +5,19 @@ from sqlalchemy.orm import Session
 
 from memoria.api.dependencies import get_namespace
 from memoria.api.schemas import (
+    ConflictPair,
     ConflictResponse,
+    ConflictsRequest,
+    ConflictsResponse,
     ConsolidateRequest,
     ConsolidateResponse,
     ConsolidationCluster,
-    MemoryCreate,
+    CoreRefreshRequest,
+    CoreRefreshResponse,
+    CoreResponse,
     MemoryContextRequest,
     MemoryContextResponse,
+    MemoryCreate,
     MemoryCreateResponse,
     MemoryHistoryResponse,
     MemoryListResponse,
@@ -21,16 +27,25 @@ from memoria.api.schemas import (
     MemorySearchResult,
     MemorySupersede,
     MemoryUpdate,
+    MemoryVerify,
     SupersedeResponse,
 )
+from memoria.core.config import settings
 from memoria.database.models import MemoryStatus, MemoryType
 from memoria.database.session import get_db
 from memoria.lifecycle.consolidation import Consolidator
 from memoria.lifecycle.contradictions import HeuristicContradictionDetector
 from memoria.lifecycle.policy import LifecyclePolicy, get_lifecycle_policy
+from memoria.memory.core import CoreMemoryService
 from memoria.memory.service import MemoryService
 from memoria.retrieval.embeddings import EmbeddingProvider, get_embedding_provider
-from memoria.retrieval.retriever import MemoryRetriever, RetrievalResult, SearchFilters, render_context
+from memoria.retrieval.retriever import (
+    MemoryRetriever,
+    RetrievalResult,
+    SearchFilters,
+    render_context,
+    render_memories,
+)
 from memoria.retrieval.tokens import TokenCounter, get_token_counter
 
 router = APIRouter(prefix="/memories", tags=["memories"])
@@ -59,6 +74,14 @@ def get_consolidator(
     policy: LifecyclePolicy = Depends(get_lifecycle_policy),
 ) -> Consolidator:
     return Consolidator(db, embedder.model_name, policy, HeuristicContradictionDetector())
+
+
+def get_core_service(
+    db: Session = Depends(get_db),
+    policy: LifecyclePolicy = Depends(get_lifecycle_policy),
+    counter: TokenCounter = Depends(get_token_counter),
+) -> CoreMemoryService:
+    return CoreMemoryService(db, policy, counter)
 
 
 @router.post(
@@ -121,6 +144,71 @@ def consolidate_memories(
     )
 
 
+@router.post("/conflicts", response_model=ConflictsResponse)
+def find_conflicts(
+    request: ConflictsRequest,
+    namespace: str = Depends(get_namespace),
+    consolidator: Consolidator = Depends(get_consolidator),
+) -> ConflictsResponse:
+    """Pairs of active memories in the same repository that may contradict each other."""
+    return ConflictsResponse(
+        pairs=[
+            ConflictPair(
+                first=MemoryResponse.model_validate(p.first),
+                second=MemoryResponse.model_validate(p.second),
+                similarity=p.similarity,
+                reasons=list(p.reasons),
+            )
+            for p in consolidator.conflicts(namespace, request.repository_id)
+        ]
+    )
+
+
+@router.get("/core", response_model=CoreResponse)
+def get_core(
+    repository_id: str | None = None,
+    token_budget: int | None = Query(None, ge=1, le=10_000, description="Defaults to CORE_TOKEN_BUDGET."),
+    namespace: str = Depends(get_namespace),
+    core: CoreMemoryService = Depends(get_core_service),
+) -> CoreResponse:
+    """The repository's core memories that fit the budget, as a context block to load at
+    the start of every session."""
+    budget = token_budget or settings.core_token_budget
+    memories, used, omitted = core.get(namespace, repository_id, budget)
+    return CoreResponse(
+        memories=[MemoryResponse.model_validate(m) for m in memories],
+        context=render_memories(memories),
+        total_tokens=used,
+        token_budget=budget,
+        omitted_for_budget=omitted,
+        token_counter=core.counter.name,
+    )
+
+
+@router.post("/core/refresh", response_model=CoreRefreshResponse)
+def refresh_core(
+    request: CoreRefreshRequest,
+    namespace: str = Depends(get_namespace),
+    core: CoreMemoryService = Depends(get_core_service),
+) -> CoreRefreshResponse:
+    """Promote the most-used memories into core memory and demote ones that no longer
+    fit. Defaults to a dry run."""
+    result = core.refresh(
+        namespace,
+        request.repository_id,
+        request.token_budget or settings.core_token_budget,
+        settings.core_min_uses if request.min_uses is None else request.min_uses,
+        dry_run=request.dry_run,
+    )
+    return CoreRefreshResponse(
+        dry_run=request.dry_run,
+        promoted=[MemoryResponse.model_validate(m) for m in result.promoted],
+        demoted=[MemoryResponse.model_validate(m) for m in result.demoted],
+        core=[MemoryResponse.model_validate(m) for m in result.core],
+        total_tokens=result.total_tokens,
+    )
+
+
 @router.post("/search", response_model=MemorySearchResponse)
 def search_memories(
     request: MemorySearchRequest,
@@ -172,6 +260,7 @@ def _retrieve(retriever: MemoryRetriever, namespace: str, request: MemorySearchR
         strategy=request.strategy,
         diversity=request.diversity,
         token_budget=request.token_budget,
+        similarity_gap=request.similarity_gap,
     )
 
 
@@ -209,6 +298,18 @@ def supersede_memory(
         superseded=MemoryResponse.model_validate(old),
         replacement=MemoryResponse.model_validate(replacement),
     )
+
+
+@router.post("/{memory_id}/verify", response_model=MemoryResponse)
+def verify_memory(
+    memory_id: UUID,
+    data: MemoryVerify,
+    namespace: str = Depends(get_namespace),
+    service: MemoryService = Depends(get_memory_service),
+) -> MemoryResponse:
+    """Record that a memory was checked against evidence (e.g. a passing test or a
+    transcript). A verified hypothesis becomes a fact."""
+    return MemoryResponse.model_validate(service.verify(memory_id, namespace, data))
 
 
 @router.get("/{memory_id}/history", response_model=MemoryHistoryResponse)
@@ -278,8 +379,9 @@ def update_memory(
 @router.delete("/{memory_id}", response_model=MemoryResponse)
 def delete_memory(
     memory_id: UUID,
+    expected_version: int | None = Query(None, ge=1, description="Fail with 409 if the memory changed."),
     namespace: str = Depends(get_namespace),
     service: MemoryService = Depends(get_memory_service),
 ) -> MemoryResponse:
     """Archive a memory (soft delete). The archived record is returned."""
-    return MemoryResponse.model_validate(service.archive(memory_id, namespace))
+    return MemoryResponse.model_validate(service.archive(memory_id, namespace, expected_version))

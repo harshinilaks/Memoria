@@ -32,7 +32,10 @@ def in_process_api(namespace: str, embedder: str | None, token_counter: str | No
     from memoria.api.dependencies import get_namespace
     from memoria.core.config import settings
     from memoria.main import app
-    from memoria.retrieval.embeddings import build_embedding_provider, get_embedding_provider
+    from memoria.retrieval.embeddings import (
+        build_embedding_provider,
+        get_embedding_provider,
+    )
     from memoria.retrieval.tokens import build_token_counter, get_token_counter
 
     logging.getLogger("memoria").setLevel(logging.WARNING)  # per-request logs would drown the report
@@ -56,6 +59,7 @@ def delete_namespace(namespace: str) -> int:
 
     with SessionLocal() as db:
         deleted = db.execute(text("DELETE FROM memories WHERE namespace = :ns"), {"ns": namespace}).rowcount
+        db.execute(text("DELETE FROM transcript_events WHERE namespace = :ns"), {"ns": namespace})
         db.commit()
     return deleted
 
@@ -86,6 +90,7 @@ def run_agent(args: argparse.Namespace) -> dict[str, Any]:
     from memoria.agent.llm import OpenAICompatibleLLM
     from memoria.benchmarks.agent import run_agent_benchmark, simulated_llm
     from memoria.benchmarks.scenarios import SCENARIOS
+    from memoria.core.config import settings
     from memoria.integrations.client import MemoriaClient
     from memoria.integrations.mcp_server import ServerConfig, build_server
     from memoria.retrieval.tokens import build_token_counter
@@ -112,7 +117,17 @@ def run_agent(args: argparse.Namespace) -> dict[str, Any]:
         return await run_agent_benchmark(
             scenarios, factory, connect, api, conditions=args.conditions, repeats=args.repeats,
             max_steps=args.max_steps, counter=counter, on_session=progress,
+            filler=args.filler, core_token_budget=args.core_token_budget,
         )
+
+    # The default recall cutoff is tuned for the fastembed model; the hashing test
+    # embedder's similarities are spread differently, so it is off there.
+    embedder = args.embedder or settings.embedding_provider
+    gap = args.recall_similarity_gap
+    if gap is None:
+        gap = ServerConfig.recall_similarity_gap if embedder == "fastembed" else None
+    elif gap < 0:
+        gap = None
 
     namespace = None
     if args.api_url:
@@ -133,7 +148,8 @@ def run_agent(args: argparse.Namespace) -> dict[str, Any]:
 
                 def connect(repository_id: str, session_id: str) -> Any:
                     config = ServerConfig(api_url="http://memoria", agent_id="memoria-bench",
-                                          session_id=session_id, repository_id=repository_id)
+                                          session_id=session_id, repository_id=repository_id,
+                                          recall_similarity_gap=gap)
                     return Client(build_server(api(), config))
 
                 result = asyncio.run(run(api(), connect))
@@ -144,11 +160,13 @@ def run_agent(args: argparse.Namespace) -> dict[str, Any]:
         agent=args.agent, model=model,
         base_url=(args.base_url or os.environ.get("LLM_BASE_URL")) if args.agent == "llm" else None,
         api_url=args.api_url or "in-process", namespace=namespace, embedder=args.embedder or "configured",
+        recall_similarity_gap=None if args.api_url else gap,
     )
     return result
 
 
 def main(argv: list[str] | None = None) -> None:
+    from memoria.benchmarks.agent import CONDITIONS
     from memoria.benchmarks.scenarios import SCENARIOS
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -174,7 +192,13 @@ def main(argv: list[str] | None = None) -> None:
     agent.add_argument("--base-url", help="OpenAI-compatible API URL (default: $LLM_BASE_URL, else OpenAI).")
     agent.add_argument("--scenarios", nargs="+", default=list(SCENARIOS), metavar="NAME",
                        help=f"Default: all ({', '.join(SCENARIOS)}).")
-    agent.add_argument("--conditions", nargs="+", default=["memory", "no-memory"], choices=["memory", "no-memory"])
+    agent.add_argument("--conditions", nargs="+", default=list(CONDITIONS), choices=CONDITIONS)
+    agent.add_argument("--filler", type=int, default=0,
+                       help="Unrelated memories added to each repository, to compare by memory size.")
+    agent.add_argument("--core-token-budget", type=int, help="Core memory budget (default: the API's).")
+    agent.add_argument("--recall-similarity-gap", type=float,
+                       help="recall's relevance cutoff, in-process only (default: 0.1 with fastembed, "
+                       "off with the hash embedder; negative: off).")
     agent.add_argument("--max-steps", type=int, default=25)
     agent.add_argument("--api-url", help="Use a running Memoria API and stdio MCP servers instead of in-process.")
 

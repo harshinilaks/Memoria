@@ -31,6 +31,10 @@ store task progress. If `remember` reports a contradiction with an outdated memo
 `supersede_memory` on the outdated one."""
 
 
+CORE_HEADER = "Core memory (the most-used knowledge from earlier sessions):"
+CORE_PROMPT = "\n\n" + CORE_HEADER + "\n{core}"
+
+
 @dataclass
 class ToolEvent:
     name: str
@@ -49,6 +53,7 @@ class AgentResult:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     seconds: float = 0.0
+    core: str = ""  # core memory added to the system prompt
 
 
 def mcp_tool_schema(tool: Any) -> dict[str, Any]:
@@ -67,24 +72,40 @@ class CodingAgent:
         memory: Client | None = None,
         max_steps: int = 25,
         on_event: Callable[[ToolEvent], None] | None = None,
+        memory_tools: set[str] | None = None,
+        load_core: bool = True,
     ):
+        """`memory_tools` limits which memory tools the model is offered (default: all).
+        `load_core` adds the repository's core memory to the system prompt."""
         self.llm = llm
         self.workspace = workspace
         self.memory = memory
         self.max_steps = max_steps
         self.on_event = on_event
+        self.allowed_memory_tools = memory_tools
+        self.load_core = load_core
 
     async def run(self, task: str) -> AgentResult:
         started = time.perf_counter()
         tools = Workspace.tool_schemas()
         memory_tools: set[str] = set()
+        system = SYSTEM_PROMPT
         if self.memory is not None:
-            listed = (await self.memory.list_tools()).tools
+            listed = [
+                t for t in (await self.memory.list_tools()).tools
+                if self.allowed_memory_tools is None or t.name in self.allowed_memory_tools
+            ]
             tools += [mcp_tool_schema(t) for t in listed]
             memory_tools = {t.name for t in listed}
-        system = SYSTEM_PROMPT + (MEMORY_PROMPT if self.memory is not None else "")
+            if "recall" in memory_tools:
+                system += MEMORY_PROMPT
+            core = await self._core() if self.load_core else ""
+            if core:
+                system += CORE_PROMPT.format(core=core)
         messages: list[dict[str, Any]] = [{"role": "system", "content": system}, {"role": "user", "content": task}]
         result = AgentResult(final_message=None, steps=0, finished=False)
+        if self.memory is not None:
+            result.core = core
 
         while result.steps < self.max_steps:
             turn = self.llm.complete(messages, tools)
@@ -112,6 +133,15 @@ class CodingAgent:
 
         result.seconds = time.perf_counter() - started
         return result
+
+    async def _core(self) -> str:
+        assert self.memory is not None
+        try:
+            result = await self.memory.read_resource("memoria://core")
+        except Exception:  # an MCP server without the resource
+            logger.debug("no core memory resource", exc_info=True)
+            return ""
+        return "\n".join(getattr(c, "text", "") for c in result.contents).strip()
 
     async def _execute(self, call: ToolCall, memory_tools: set[str]) -> ToolEvent:
         try:

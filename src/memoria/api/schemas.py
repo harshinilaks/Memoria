@@ -2,7 +2,14 @@ from datetime import datetime
 from typing import Any, Optional
 from uuid import UUID
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from memoria.database.models import MemoryStatus, MemoryType
 from memoria.retrieval.retriever import RetrievalStrategy
@@ -25,20 +32,39 @@ class MemoryCreate(BaseModel):
         True,
         description="Merge into an existing near-duplicate active memory instead of storing a new one.",
     )
+    evidence: Optional[str] = Field(
+        None, max_length=4000, description="How the claim is known, e.g. 'tests passed in session s3'."
+    )
+    verified: bool = Field(False, description="The claim was checked against evidence when stored.")
 
 
 class MemorySupersede(BaseModel):
-    """Replacement for an active memory. Omitted type and importance are inherited."""
+    """Replacement for an active memory: either new `content` (a new memory is stored;
+    omitted type and importance are inherited) or the id of an existing active memory."""
 
     model_config = ConfigDict(extra="forbid")
 
-    content: str = Field(..., min_length=1, max_length=10000)
+    content: Optional[str] = Field(None, min_length=1, max_length=10000)
+    replacement_id: Optional[UUID] = Field(
+        None, description="Supersede by an existing active memory instead of storing new content."
+    )
     agent_id: str = Field(..., min_length=1, max_length=255)
     session_id: str = Field(..., min_length=1, max_length=255)
     memory_type: Optional[MemoryType] = None
     source: Optional[str] = Field(None, max_length=500)
     importance_score: Optional[float] = Field(None, ge=0.0, le=1.0)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    evidence: Optional[str] = Field(None, max_length=4000)
+    verified: bool = False
+    expected_version: Optional[int] = Field(
+        None, ge=1, description="Fail with 409 if the memory being replaced has changed since this version."
+    )
+
+    @model_validator(mode="after")
+    def content_or_replacement(self) -> "MemorySupersede":
+        if (self.content is None) == (self.replacement_id is None):
+            raise ValueError("give exactly one of content or replacement_id")
+        return self
 
 
 class MemoryUpdate(BaseModel):
@@ -49,8 +75,12 @@ class MemoryUpdate(BaseModel):
     content: Optional[str] = Field(None, min_length=1, max_length=10000)
     importance_score: Optional[float] = Field(None, ge=0.0, le=1.0)
     metadata: Optional[dict[str, Any]] = None
+    core: Optional[bool] = Field(None, description="Pin to (or remove from) the repository's core memory.")
+    expected_version: Optional[int] = Field(
+        None, ge=1, description="Fail with 409 if the memory has changed since this version."
+    )
 
-    @field_validator("content", "metadata")
+    @field_validator("content", "metadata", "core")
     @classmethod
     def reject_explicit_null(cls, value: Any) -> Any:
         if value is None:
@@ -76,7 +106,24 @@ class MemoryResponse(BaseModel):
     status: MemoryStatus
     superseded_by_id: Optional[UUID]
     reinforcement_count: int
+    access_count: int = 0
+    verified_at: Optional[datetime] = None
+    evidence: Optional[str] = None
+    core: bool = False
+    version: int = 1
     metadata: dict[str, Any] = Field(validation_alias=AliasChoices("metadata_", "metadata"))
+
+
+class MemoryVerify(BaseModel):
+    """Record that a memory was checked against evidence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    evidence: str = Field(..., min_length=1, max_length=4000)
+    memory_type: Optional[MemoryType] = Field(
+        None, description="New type. Defaults to turning a hypothesis into a fact; others keep their type."
+    )
+    expected_version: Optional[int] = Field(None, ge=1)
 
 
 class ConflictResponse(BaseModel):
@@ -162,6 +209,12 @@ class MemorySearchRequest(BaseModel):
     min_similarity: Optional[float] = Field(
         None, ge=-1.0, le=1.0, description="Minimum cosine similarity to include a result."
     )
+    similarity_gap: Optional[float] = Field(
+        None,
+        ge=0.0,
+        le=2.0,
+        description="Drop results whose similarity is more than this below the best match's.",
+    )
     repository_id: Optional[str] = None
     session_id: Optional[str] = None
     memory_type: Optional[MemoryType] = None
@@ -201,3 +254,127 @@ class MemoryContextResponse(MemorySearchResponse):
     context: str = Field(description="Selected memories rendered one per line, ready for a prompt.")
     token_budget: int
     token_counter: str
+
+
+class CoreResponse(BaseModel):
+    memories: list[MemoryResponse]
+    context: str = Field(description="Core memories rendered one per line, ready for a prompt.")
+    total_tokens: int
+    token_budget: int
+    omitted_for_budget: int
+    token_counter: str
+
+
+class CoreRefreshRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repository_id: Optional[str] = None
+    token_budget: Optional[int] = Field(None, ge=1, le=10_000, description="Defaults to CORE_TOKEN_BUDGET.")
+    min_uses: Optional[int] = Field(
+        None, ge=0, description="Uses (recalls + reinforcements + verification) needed for promotion."
+    )
+    dry_run: bool = True
+
+
+class CoreRefreshResponse(BaseModel):
+    dry_run: bool
+    promoted: list[MemoryResponse]
+    demoted: list[MemoryResponse]
+    core: list[MemoryResponse] = Field(description="The core set after the refresh.")
+    total_tokens: int
+
+
+class ConflictsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repository_id: Optional[str] = None
+
+
+class ConflictPair(BaseModel):
+    first: MemoryResponse
+    second: MemoryResponse
+    similarity: float
+    reasons: list[str]
+
+
+class ConflictsResponse(BaseModel):
+    pairs: list[ConflictPair]
+
+
+class TranscriptEventIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str = Field(..., min_length=1, max_length=32, description="e.g. task, tool, message, note.")
+    name: Optional[str] = Field(None, max_length=255, description="Tool name for tool events.")
+    content: str = Field(..., max_length=50_000)
+    is_error: bool = False
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class TranscriptAppend(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(..., min_length=1, max_length=255)
+    agent_id: str = Field(..., min_length=1, max_length=255)
+    repository_id: Optional[str] = Field(None, min_length=1, max_length=255)
+    events: list[TranscriptEventIn] = Field(..., min_length=1, max_length=500)
+
+
+class TranscriptAppendResponse(BaseModel):
+    session_id: str
+    first_seq: int
+    count: int
+
+
+class TranscriptEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    session_id: str
+    agent_id: str
+    repository_id: Optional[str]
+    seq: int
+    kind: str
+    name: Optional[str]
+    content: str
+    is_error: bool
+    created_at: datetime
+    metadata: dict[str, Any] = Field(validation_alias=AliasChoices("metadata_", "metadata"))
+
+
+class TranscriptSessionSummary(BaseModel):
+    session_id: str
+    agent_id: str
+    repository_id: Optional[str]
+    events: int
+    started_at: datetime
+    ended_at: datetime
+
+
+class TranscriptSessionsResponse(BaseModel):
+    sessions: list[TranscriptSessionSummary]
+
+
+class TranscriptResponse(BaseModel):
+    session_id: str
+    events: list[TranscriptEventResponse]
+
+
+class TranscriptSearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(..., min_length=1, max_length=2000)
+    repository_id: Optional[str] = None
+    session_id: Optional[str] = None
+    kind: Optional[str] = None
+    limit: int = Field(10, ge=1, le=50)
+
+
+class TranscriptSearchHit(BaseModel):
+    event: TranscriptEventResponse
+    rank: float
+    snippet: str
+
+
+class TranscriptSearchResponse(BaseModel):
+    results: list[TranscriptSearchHit]

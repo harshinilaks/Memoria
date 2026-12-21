@@ -6,7 +6,10 @@ import pytest
 from memoria.database.models import MemoryType
 from memoria.lifecycle.analysis import Relation, classify
 from memoria.lifecycle.consolidation import plan_clusters
-from memoria.lifecycle.contradictions import ConflictReason, HeuristicContradictionDetector
+from memoria.lifecycle.contradictions import (
+    ConflictReason,
+    HeuristicContradictionDetector,
+)
 from memoria.lifecycle.policy import LifecyclePolicy
 from memoria.lifecycle.scoring import effective_importance, recency, score
 

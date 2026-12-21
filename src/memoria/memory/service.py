@@ -1,14 +1,27 @@
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-from memoria.api.schemas import MemoryCreate, MemorySupersede, MemoryUpdate
-from memoria.core.exceptions import MemoryNotFoundError, MemoryStateError
+from memoria.api.schemas import (
+    MemoryCreate,
+    MemorySupersede,
+    MemoryUpdate,
+    MemoryVerify,
+)
+from memoria.core.exceptions import (
+    MemoryNotFoundError,
+    MemoryStateError,
+    VersionConflictError,
+)
 from memoria.database.models import Memory, MemoryStatus, MemoryType
 from memoria.lifecycle.analysis import Conflict, find_relations
-from memoria.lifecycle.contradictions import ContradictionDetector, HeuristicContradictionDetector
+from memoria.lifecycle.contradictions import (
+    ContradictionDetector,
+    HeuristicContradictionDetector,
+)
 from memoria.lifecycle.policy import LifecyclePolicy
 from memoria.memory.repository import MemoryRepository
 from memoria.retrieval.backfill import set_embedding
@@ -73,6 +86,9 @@ class MemoryService:
             changes: dict = {"reinforcement_count": existing.reinforcement_count + 1}
             if data.importance_score is not None:
                 changes["importance_score"] = max(existing.importance_score or 0.0, data.importance_score)
+            if data.verified and existing.verified_at is None:
+                changes["verified_at"] = _now()
+                changes["evidence"] = data.evidence or existing.evidence
             memory = self.repository.update(existing, **changes)
             logger.info(
                 "memory deduplicated",
@@ -80,8 +96,13 @@ class MemoryService:
             )
             return CreateResult(memory, deduplicated=True, conflicts=conflicts)
 
-        fields = data.model_dump(exclude={"metadata", "deduplicate"})
-        memory = Memory(namespace=namespace, metadata_=data.metadata, **fields)
+        fields = data.model_dump(exclude={"metadata", "deduplicate", "verified"})
+        memory = Memory(
+            namespace=namespace,
+            metadata_=data.metadata,
+            verified_at=_now() if data.verified else None,
+            **fields,
+        )
         set_embedding(memory, self.embedder.model_name, vector)
         memory = self.repository.add(memory)
         logger.info(
@@ -127,6 +148,7 @@ class MemoryService:
                 f"Memory {memory.id} is superseded by {memory.superseded_by_id}; update the current version"
             )
         changes = data.model_dump(exclude_unset=True)
+        _check_version(memory, changes.pop("expected_version", None))
         if "metadata" in changes:
             changes["metadata_"] = changes.pop("metadata")
         if "content" in changes and changes["content"] != memory.content:
@@ -139,10 +161,15 @@ class MemoryService:
         return memory
 
     def supersede(self, memory_id: UUID, namespace: str, data: MemorySupersede) -> tuple[Memory, Memory]:
-        """Replace an active memory with a new one, keeping the old one as linked history."""
+        """Replace an active memory, keeping the old one as linked history. The replacement
+        is new content, or an existing active memory (e.g. the winner of a contradiction)."""
         old = self._get_or_raise(memory_id, namespace)
         if old.status != MemoryStatus.ACTIVE:
             raise MemoryStateError(f"Only active memories can be superseded; {old.id} is {old.status.value}")
+        _check_version(old, data.expected_version)
+        if data.replacement_id is not None:
+            return self._supersede_by_existing(old, str(data.replacement_id), namespace, data)
+        assert data.content is not None
         replacement = Memory(
             namespace=namespace,
             repository_id=old.repository_id,
@@ -155,6 +182,9 @@ class MemoryService:
                 data.importance_score if data.importance_score is not None else old.importance_score
             ),
             metadata_=data.metadata,
+            evidence=data.evidence,
+            verified_at=_now() if data.verified else None,
+            core=old.core,
         )
         set_embedding(replacement, self.embedder.model_name, self._embed(data.content))
         old, replacement = self.repository.supersede(old, replacement)
@@ -163,6 +193,50 @@ class MemoryService:
             extra={"memory_id": old.id, "replacement_id": replacement.id, "namespace": namespace},
         )
         return old, replacement
+
+    def _supersede_by_existing(
+        self, old: Memory, replacement_id: str, namespace: str, data: MemorySupersede
+    ) -> tuple[Memory, Memory]:
+        replacement = self._get_or_raise(replacement_id, namespace)
+        if replacement.id == old.id:
+            raise MemoryStateError("A memory cannot supersede itself")
+        if replacement.status != MemoryStatus.ACTIVE:
+            raise MemoryStateError(
+                f"The replacement must be active; {replacement.id} is {replacement.status.value}"
+            )
+        if replacement.repository_id != old.repository_id:
+            raise MemoryStateError("The replacement must belong to the same repository")
+        if data.verified and replacement.verified_at is None:
+            replacement.verified_at = _now()
+            replacement.evidence = data.evidence or replacement.evidence
+        replacement.core = replacement.core or old.core
+        old.status = MemoryStatus.SUPERSEDED
+        old.superseded_by_id = replacement.id
+        old.core = False
+        self.repository.db.commit()
+        self.repository.db.refresh(old)
+        self.repository.db.refresh(replacement)
+        logger.info(
+            "memory superseded",
+            extra={"memory_id": old.id, "replacement_id": replacement.id, "namespace": namespace},
+        )
+        return old, replacement
+
+    def verify(self, memory_id: UUID, namespace: str, data: MemoryVerify) -> Memory:
+        """Mark an active memory as checked against evidence. A verified hypothesis becomes
+        a fact unless another type is given."""
+        memory = self._get_or_raise(memory_id, namespace)
+        if memory.status != MemoryStatus.ACTIVE:
+            raise MemoryStateError(f"Only active memories can be verified; {memory.id} is {memory.status.value}")
+        _check_version(memory, data.expected_version)
+        memory_type = data.memory_type or (
+            MemoryType.FACT if memory.memory_type == MemoryType.HYPOTHESIS else memory.memory_type
+        )
+        memory = self.repository.update(
+            memory, verified_at=_now(), evidence=data.evidence, memory_type=memory_type
+        )
+        logger.info("memory verified", extra={"memory_id": memory.id, "namespace": namespace})
+        return memory
 
     def history(self, memory_id: UUID, namespace: str) -> tuple[Memory, "list[Memory]", "list[Memory]"]:
         memory = self._get_or_raise(memory_id, namespace, include_archived=True)
@@ -187,8 +261,10 @@ class MemoryService:
             frontier = [m.id for m in found]
         return memory, newer, older
 
-    def archive(self, memory_id: UUID, namespace: str) -> Memory:
-        memory = self.repository.archive(self._get_or_raise(memory_id, namespace))
+    def archive(self, memory_id: UUID, namespace: str, expected_version: int | None = None) -> Memory:
+        memory = self._get_or_raise(memory_id, namespace)
+        _check_version(memory, expected_version)
+        memory = self.repository.update(memory, status=MemoryStatus.ARCHIVED, core=False)
         logger.info("memory archived", extra={"memory_id": memory.id, "namespace": namespace})
         return memory
 
@@ -200,3 +276,12 @@ class MemoryService:
         if memory is None:
             raise MemoryNotFoundError(str(memory_id), namespace)
         return memory
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _check_version(memory: Memory, expected: int | None) -> None:
+    if expected is not None and memory.version != expected:
+        raise VersionConflictError(memory.id, expected, memory.version)

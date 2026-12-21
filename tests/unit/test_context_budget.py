@@ -5,7 +5,12 @@ import pytest
 
 from memoria.database.models import MemoryType
 from memoria.retrieval.selection import Candidate, select
-from memoria.retrieval.tokens import CharacterTokenCounter, TiktokenCounter, build_token_counter, render_memory
+from memoria.retrieval.tokens import (
+    CharacterTokenCounter,
+    TiktokenCounter,
+    build_token_counter,
+    render_memory,
+)
 
 
 def candidate(name: str, relevance: float, tokens: int = 10, vector: list[float] | None = None) -> Candidate[str]:

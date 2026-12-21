@@ -1,7 +1,7 @@
 import logging
 from dataclasses import dataclass, field
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, select, true
 from sqlalchemy.orm import Session, aliased
 
 from memoria.database.models import Memory, MemoryEmbedding, MemoryStatus, MemoryType
@@ -11,6 +11,14 @@ from memoria.lifecycle.policy import LifecyclePolicy
 from memoria.lifecycle.scoring import effective_importance
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ConflictingPair:
+    first: Memory
+    second: Memory
+    similarity: float
+    reasons: tuple[str, ...]
 
 
 @dataclass
@@ -109,6 +117,18 @@ class Consolidator:
         )
         return clusters
 
+    def conflicts(self, namespace: str, repository_id: str | None = None) -> list[ConflictingPair]:
+        """Pairs of similar active memories in the same repository that may contradict
+        each other, most similar first. Nothing is changed."""
+        pairs = []
+        for a, b, similarity in self._similar_pairs(
+            namespace, repository_id, None, None, self.policy.conflict_threshold, same_type=False
+        ):
+            result = classify(a.content, a.memory_type, b, similarity, self.policy.dedup_threshold, self.detector)
+            if result.relation is Relation.CONFLICT:
+                pairs.append(ConflictingPair(a, b, similarity, tuple(r.value for r in result.reasons)))
+        return sorted(pairs, key=lambda p: (-p.similarity, p.first.id, p.second.id))
+
     def _duplicate_pairs(
         self,
         namespace: str,
@@ -117,6 +137,22 @@ class Consolidator:
         memory_type: MemoryType | None,
         threshold: float,
     ) -> list[tuple[Memory, Memory]]:
+        pairs = []
+        for a, b, similarity in self._similar_pairs(namespace, repository_id, session_id, memory_type, threshold):
+            result = classify(a.content, a.memory_type, b, similarity, threshold, self.detector)
+            if result.relation is Relation.DUPLICATE:
+                pairs.append((a, b))
+        return pairs
+
+    def _similar_pairs(
+        self,
+        namespace: str,
+        repository_id: str | None,
+        session_id: str | None,
+        memory_type: MemoryType | None,
+        threshold: float,
+        same_type: bool = True,
+    ) -> list[tuple[Memory, Memory, float]]:
         ma, mb = aliased(Memory), aliased(Memory)
         ea, eb = aliased(MemoryEmbedding), aliased(MemoryEmbedding)
         distance = ea.embedding.cosine_distance(eb.embedding)
@@ -127,7 +163,7 @@ class Consolidator:
                 mb,
                 and_(
                     mb.namespace == ma.namespace,
-                    mb.memory_type == ma.memory_type,
+                    mb.memory_type == ma.memory_type if same_type else true(),
                     mb.repository_id.is_not_distinct_from(ma.repository_id),
                     ma.id < mb.id,
                 ),
@@ -150,12 +186,7 @@ class Consolidator:
             if memory_type is not None:
                 stmt = stmt.where(alias.memory_type == memory_type)
 
-        pairs = []
-        for a, b, similarity in self.db.execute(stmt).all():
-            result = classify(a.content, a.memory_type, b, float(similarity), threshold, self.detector)
-            if result.relation is Relation.DUPLICATE:
-                pairs.append((a, b))
-        return pairs
+        return [(a, b, float(similarity)) for a, b, similarity in self.db.execute(stmt).all()]
 
     def _apply(self, cluster: Cluster) -> None:
         canonical = cluster.canonical

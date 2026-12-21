@@ -4,10 +4,20 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import CheckConstraint, DateTime, Enum, ForeignKey, Index, String, Text
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Computed,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Index,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
-
 
 # Must match the embedding provider's output size; changing it requires a migration.
 EMBEDDING_DIMENSIONS = 384
@@ -63,6 +73,16 @@ class Memory(Base):
     )
     # Times the same knowledge was stored again and merged into this memory.
     reinforcement_count: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")
+    # Times the memory was returned by search, recall or context (not by get or core).
+    access_count: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")
+    # Set when the memory was checked against evidence; `evidence` says how.
+    verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    evidence: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Core memories are loaded into every session of their repository.
+    core: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    # Incremented on every ORM update; clients can pass `expected_version` to avoid
+    # overwriting a change they have not seen.
+    version: Mapped[int] = mapped_column(nullable=False, default=1, server_default="1")
     # `metadata` is reserved on declarative classes, so the attribute is `metadata_`
     # while the column keeps the name `metadata`.
     metadata_: Mapped[dict[str, Any]] = mapped_column(
@@ -82,6 +102,7 @@ class Memory(Base):
         Index("idx_repository_session", "repository_id", "session_id"),
         Index("idx_agent_session", "agent_id", "session_id"),
     )
+    __mapper_args__ = {"version_id_col": version}
 
 
 class MemoryEmbedding(Base):
@@ -109,4 +130,36 @@ class MemoryEmbedding(Base):
             postgresql_with={"m": 16, "ef_construction": 64},
             postgresql_ops={"embedding": "vector_cosine_ops"},
         ),
+    )
+
+
+class TranscriptEvent(Base):
+    """One event of an agent session: the task, a tool call and its output, or a message.
+
+    Transcripts are the raw record of what happened. Memories are claims distilled from
+    them, so dreaming can check memories against transcripts."""
+
+    __tablename__ = "transcript_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    namespace: Mapped[str] = mapped_column(String(255), nullable=False)
+    repository_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    session_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    seq: Mapped[int] = mapped_column(nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    is_error: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    metadata_: Mapped[dict[str, Any]] = mapped_column("metadata", JSONB, nullable=False, default=dict)
+    search: Mapped[Any] = mapped_column(
+        TSVECTOR,
+        Computed("to_tsvector('english', coalesce(name, '') || ' ' || content)", persisted=True),
+    )
+
+    __table_args__ = (
+        UniqueConstraint("namespace", "session_id", "seq", name="uq_transcript_session_seq"),
+        Index("idx_transcript_repository_created", "namespace", "repository_id", "created_at"),
+        Index("idx_transcript_search", "search", postgresql_using="gin"),
     )

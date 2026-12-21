@@ -1,5 +1,6 @@
 """File and test tools for the example agent, confined to one directory."""
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -43,8 +44,11 @@ class Workspace:
 
     def run_tests(self) -> str:
         try:
+            # No bytecode cache: a file rewritten within the same second at the same size
+            # would otherwise run from its stale .pyc.
             result = subprocess.run(
-                self.test_command, cwd=self.root, capture_output=True, text=True, timeout=self.timeout
+                self.test_command, cwd=self.root, capture_output=True, text=True, timeout=self.timeout,
+                env=os.environ | {"PYTHONDONTWRITEBYTECODE": "1"},
             )
         except subprocess.TimeoutExpired:
             return f"Tests timed out after {self.timeout:.0f}s."

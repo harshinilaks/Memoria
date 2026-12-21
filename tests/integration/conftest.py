@@ -13,7 +13,10 @@ from sqlalchemy.orm import Session, sessionmaker
 from memoria.api.dependencies import get_namespace
 from memoria.database.session import get_db
 from memoria.main import app
-from memoria.retrieval.embeddings import HashingEmbeddingProvider, get_embedding_provider
+from memoria.retrieval.embeddings import (
+    HashingEmbeddingProvider,
+    get_embedding_provider,
+)
 from memoria.retrieval.tokens import CharacterTokenCounter, get_token_counter
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -62,7 +65,7 @@ def engine() -> Generator[Engine, None, None]:
 @pytest.fixture()
 def db_session(engine: Engine) -> Generator[Session, None, None]:
     with engine.begin() as conn:
-        conn.execute(text("TRUNCATE memories CASCADE"))
+        conn.execute(text("TRUNCATE memories, transcript_events CASCADE"))
     session = sessionmaker(bind=engine, autocommit=False, autoflush=False)()
     try:
         yield session

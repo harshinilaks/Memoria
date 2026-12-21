@@ -82,8 +82,10 @@ class ScriptedLLM:
     def __init__(self, steps: Sequence[ScriptStep]):
         self.steps = list(steps)
         self.calls = 0
+        self.requests: list[list[dict[str, Any]]] = []  # the messages of each call
 
     def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> AssistantTurn:
+        self.requests.append([dict(m) for m in messages])
         if self.calls >= len(self.steps):
             return AssistantTurn(content="Script finished.")
         step = self.steps[self.calls]

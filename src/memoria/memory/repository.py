@@ -170,7 +170,11 @@ class MemoryRepository:
             self.db.execute(
                 update(Memory)
                 .where(Memory.id.in_(memory_ids))
-                .values(last_accessed_at=datetime.now(timezone.utc), updated_at=Memory.updated_at)
+                .values(
+                    last_accessed_at=datetime.now(timezone.utc),
+                    access_count=Memory.access_count + 1,
+                    updated_at=Memory.updated_at,
+                )
                 .execution_options(synchronize_session=False)
             )
 
@@ -184,3 +188,16 @@ class MemoryRepository:
         self.db.commit()
         self.db.refresh(memory)
         return memory
+
+    def in_repository(
+        self, namespace: str, repository_id: Optional[str], *, core_only: bool = False
+    ) -> Sequence[Memory]:
+        """Active memories of exactly this repository (NULL matches NULL)."""
+        query = select(Memory).where(
+            Memory.namespace == namespace,
+            Memory.status == MemoryStatus.ACTIVE,
+            Memory.repository_id.is_not_distinct_from(repository_id),
+        )
+        if core_only:
+            query = query.where(Memory.core.is_(True))
+        return self.db.execute(query.order_by(Memory.created_at, Memory.id)).scalars().all()
