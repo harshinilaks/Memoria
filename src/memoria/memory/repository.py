@@ -22,6 +22,10 @@ class MemoryRepository:
         self.db.refresh(memory)
         return memory
 
+    def add_all(self, memories: Sequence[Memory]) -> None:
+        self.db.add_all(memories)
+        self.db.commit()
+
     def get_by_id(
         self, memory_id: str, namespace: str, include_archived: bool = False
     ) -> Optional[Memory]:

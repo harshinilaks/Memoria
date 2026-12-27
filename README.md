@@ -177,7 +177,7 @@ With Ollama, start the server with a larger context window, e.g. `OLLAMA_CONTEXT
 
 ## Benchmarks
 
-`memoria-bench` runs two benchmarks and writes a JSON result plus a Markdown report to `benchmark-results/`. Each result records the git commit (with `-dirty` for uncommitted changes), embedder, token counter, model and every setting. By default both run the API in-process against `DATABASE_URL` in a new namespace, which is deleted afterwards (`--keep` keeps it).
+`memoria-bench` runs three benchmarks and writes a JSON result plus a Markdown report to `benchmark-results/`. Each result records the git commit (with `-dirty` for uncommitted changes), embedder, token counter, model and every setting. By default both run the API in-process against `DATABASE_URL` in a new namespace, which is deleted afterwards (`--keep` keeps it).
 
 ```bash
 uv run memoria-bench retrieval                    # real fastembed model
@@ -185,6 +185,8 @@ uv run memoria-bench retrieval --embedder hash --token-counter chars --filler 20
 uv run memoria-bench agent                        # simulated agent, memory vs no memory
 LLM_MODEL=gpt-4.1-mini OPENAI_API_KEY=... uv run memoria-bench agent --agent llm --repeats 3
 uv run memoria-bench agent --api-url http://localhost:8000   # running API, stdio memoria-mcp per session
+uv run memoria-bench longmemeval --limit 50       # LongMemEval_S retrieval on a 50-question sample
+OPENAI_API_KEY=... uv run memoria-bench longmemeval --reader gpt-4o-mini   # plus QA accuracy, judged by GPT-4o
 ```
 
 ### Retrieval benchmark
@@ -257,6 +259,41 @@ Simulated agent, fastembed, 1 repeat:
 - **Learning curve (`registry`).** Every memory condition passes all 10 sessions except core-only on session 10: the 10th memory no longer fits core memory's 300-token budget, so one lesson is left out. no-memory fails every session that needs an earlier lesson.
 - **Memory size.** With `--filler 200` (about 206 memories, 4,600 tokens in the repository), memory and memory+dream are unchanged (90% and 100% on sessions needing a lesson), but core-only drops to 60%: core memory holds the most-used memories, and a small budget can't cover a large repository. Core memory works as a starting point, with search for the rest, not as a replacement for it.
 - **Cost.** Most of the extra prompt tokens are the memory tool definitions, sent on every step; core-only needs fewer tools and steps, so it costs about half as much as search.
+
+### LongMemEval
+
+[LongMemEval](https://github.com/xiaowu0162/LongMemEval) (Wu et al., ICLR 2025) is a public benchmark for long-term memory in chat assistants, so results can be compared with other systems. Each of its 500 questions comes with its own chat history: about 50 timestamped sessions in LongMemEval_S, with labels for the turns and sessions that hold the answer. The questions test information extraction, multi-session reasoning, knowledge updates, temporal reasoning and abstention ("I don't know"). `memoria-bench longmemeval` downloads the cleaned LongMemEval_S data (MIT licence) to `~/.cache/memoria/longmemeval` on first use.
+
+For each question:
+1. **Import:** the user side of the history goes into Memoria through `POST /memories/batch`, one memory per user turn or per session (`--granularity`), in a repository named after the question. Memories are backdated so the question is asked now and the real gaps between sessions remain, which recency ranking needs for knowledge-update questions. The same turns are also appended as transcripts.
+2. **Search:** the question runs through each system (`--systems`), keeping the top 50:
+   - `memoria-similarity`, `memoria-hybrid` and `memoria-hybrid+diversity` (memory search);
+   - `memoria-transcripts` (Phase 7 full-text transcript search);
+   - `bm25`, the paper's `flat-bm25` baseline (Okapi BM25 on whitespace tokens, as in `rank_bm25`).
+3. **Score:** the official retrieval metrics, `recall_any@k` (at least one answer unit retrieved), `recall_all@k` (all of them) and `ndcg_any@k`, ported from the official evaluation code. Turn rankings are scored at turn level and converted to session level. As in the official evaluation, abstention questions are excluded from retrieval scores. Results are also broken down by question type.
+
+With `--reader MODEL`, a reader model answers each question from the top `--qa-top-k` memories of `--qa-system` (shown in date order, with the question date), and a judge model (`--judge`, default GPT-4o as in the paper) grades the answer with the official per-type prompts. The run writes `*.hypotheses.jsonl` in the format of the official `evaluate_qa.py`, so the answers can also be graded with that script. Both models take any OpenAI-compatible API (`--base-url`, `--judge-base-url`). Tests use fake models; no QA run with a real model has been done yet.
+
+Embeddings are cached in `~/.cache/memoria/longmemeval`, so later runs skip re-embedding the history. A full run on LongMemEval_S takes about 1.5 hours on 8 CPU cores, mostly embedding; a rerun with cached embeddings takes about 35 minutes.
+
+<!-- LONGMEMEVAL_RESULTS -->
+Full LongMemEval_S, fastembed `bge-small-en-v1.5`: 500 questions, 419 scored (abstention questions excluded). `recall_all@10` means every evidence session was in the top 10:
+
+| System | Session memories | Turn memories, scored by session | Turn memories, `recall_any@5` by turn |
+|---|---|---|---|
+| `memoria-similarity` | 0.94 | 0.89 | 0.88 |
+| `memoria-hybrid` | 0.91 | 0.87 | 0.87 |
+| `memoria-transcripts` | 0.89 | 0.81 | 0.87 |
+| `bm25` (paper baseline) | 0.82 | 0.64 | 0.72 |
+| `memoria-hybrid+diversity` | 0.57 | 0.52 | 0.74 |
+
+- **Embeddings beat BM25,** most on multi-session questions (0.93 vs 0.70 with session memories), where the question shares few words with the evidence.
+- **Recency costs on knowledge updates.** `hybrid` finds both the old and the updated session less often than `similarity` (0.86 vs 0.97 with session memories), because it ranks the older one lower. That suits answering, which needs the current value, but these retrieval metrics count the old session too.
+- **Diversity hurts here.** LongMemEval often needs several similar sessions (the old and the new fact), which MMR treats as redundant.
+- **Transcript search misses preferences** (0.53): preference questions rarely repeat the words of the session that holds the preference, and full-text search needs them to.
+- **Latency per question:** search p50 is 61 ms (`similarity`) and 13 ms (transcripts); importing the 48 sessions takes 0.7 s with cached embeddings.
+
+QA accuracy, the paper's headline metric, needs a reader model and hasn't been run.
 
 ## Local development
 
@@ -363,6 +400,10 @@ curl -X POST http://localhost:8000/api/v1/transcripts/events \
 curl -X POST http://localhost:8000/api/v1/transcripts/search \
   -H "Content-Type: application/json" -d '{"query": "grams", "repository_id": "memoria"}'
 
+# Import up to 500 memories at once (stored as given: no deduplication or contradiction checks)
+curl -X POST localhost:8000/api/v1/memories/batch -H 'Content-Type: application/json' \
+  -d '{"memories": [{"content": "Prefers dark mode", "memory_type": "fact", "agent_id": "importer", "session_id": "chat-1"}]}'
+
 # Health (includes a database check; returns 503 if the database is unreachable)
 curl http://localhost:8000/health
 ```
@@ -396,3 +437,4 @@ uv run pytest -m fastembed
 ## References
 
 - Lance Martin, ["The components of agent memory"](https://www.anthropic.com/research/components-of-agent-memory), Anthropic, November 6, 2026. The inspiration for Phase 7: transcripts, verification and provenance, core (injected) memory, dreaming, and the wrong-note, learning-curve and memory-size benchmarks.
+- Di Wu, Hongwei Wang, Wenhao Yu, Yuwei Zhang, Kai-Wei Chang, Dong Yu, ["LongMemEval: Benchmarking Chat Assistants on Long-Term Interactive Memory"](https://arxiv.org/abs/2410.10813), ICLR 2025. The data and evaluation behind `memoria-bench longmemeval`.

@@ -1,9 +1,12 @@
+import json
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import anyio
 import httpx
 from fastapi.testclient import TestClient
 from mcp import Client
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from memoria.benchmarks.agent import run_agent_benchmark, simulated_llm
@@ -136,3 +139,83 @@ def test_learning_curve_report(client: TestClient) -> None:
     report = agent_markdown(result)
     assert "## Learning curve: registry" in report
     assert "| 10 * | 100% (10 mem) | 0% |" in report
+
+
+def lme_entry(qid: str, qtype: str = "knowledge-update") -> dict[str, Any]:
+    def turn(role: str, content: str, answer: bool = False) -> dict[str, Any]:
+        return {"role": role, "content": content, **({"has_answer": True} if answer else {})}
+
+    filler = [[turn("user", f"Tell me a fact about planet number {i} and its moons"), turn("assistant", "ok")]
+              for i in range(6)]
+    return {
+        "question_id": qid,
+        "question_type": qtype,
+        "question": "Where do I keep my bicycle now?",
+        "answer": "In the garage",
+        "question_date": "2023/05/30 (Tue) 10:00",
+        "haystack_session_ids": [f"s{i}" for i in range(6)] + ["answer_a", "answer_b"],
+        "haystack_dates": [f"2023/04/0{i + 1} (Sat) 09:00" for i in range(6)]
+        + ["2023/05/10 (Wed) 09:00", "2023/05/20 (Sat) 09:00"],
+        "haystack_sessions": filler + [
+            [turn("user", "I keep my bicycle in the shed", True), turn("assistant", "Noted")],
+            [turn("user", "Hi there"), turn("user", "I moved my bicycle to the garage", True)],
+        ],
+    }
+
+
+def test_longmemeval_benchmark(client: TestClient, db_session: Session, tmp_path) -> None:
+    from memoria.benchmarks import longmemeval as lme
+    from memoria.benchmarks.report import longmemeval_markdown
+    from memoria.core.config import settings
+
+    entries = [lme_entry("q1"), lme_entry("q2_abs", "multi-session")]
+    prompts: list[str] = []
+
+    def reader(prompt: str, max_tokens: int) -> str:
+        prompts.append(prompt)
+        return "In the garage." if "garage" in prompt else "I don't know."
+
+    def judge(prompt: str, max_tokens: int) -> str:
+        return "yes" if "Model Response: In the garage." in prompt or "unanswerable" in prompt else "no"
+
+    result = lme.run_longmemeval(client, db_session, settings.dev_namespace, entries, reader=reader, judge=judge)
+
+    assert result["settings"]["retrieval_questions"] == 1
+    for granularity in ("turn", "session"):
+        for system in lme.SYSTEMS:
+            overall = result["retrieval"][granularity][system]["overall"]
+            assert overall["questions"] == 1
+            assert 0 <= overall["session"]["recall_any@10"] <= 1
+    assert result["retrieval"]["turn"]["memoria-similarity"]["overall"]["turn"]["recall_all@10"] == 1.0
+    assert result["retrieval"]["session"]["bm25"]["overall"]["session"]["recall_all@10"] == 1.0
+    # Every question's memories and transcripts are removed after it is scored.
+    assert db_session.execute(text("SELECT count(*) FROM memories")).scalar() == 0
+    assert db_session.execute(text("SELECT count(*) FROM transcript_events")).scalar() == 0
+
+    qa = result["qa"]
+    assert [h["question_id"] for h in qa["hypotheses"]] == ["q1", "q2_abs"]
+    assert qa["accuracy"] == 1.0 and set(qa["by_type"]) == {"knowledge-update", "abstention"}
+    assert "Current date: 2023/05/30 (Tue) 10:00" in prompts[0]
+    assert prompts[0].index("shed") < prompts[0].index("garage")  # history is chronological
+
+    json_path, md_path = write_result(result, tmp_path)
+    hypotheses = json_path.with_suffix(".hypotheses.jsonl").read_text().splitlines()
+    assert json.loads(hypotheses[0]) == {"question_id": "q1", "hypothesis": "In the garage."}
+    assert "## QA accuracy" in longmemeval_markdown(result) and "`bm25`" in md_path.read_text()
+
+
+def test_longmemeval_backdates_memories(client: TestClient, db_session: Session) -> None:
+    from memoria.benchmarks import longmemeval as lme
+
+    entry = lme_entry("q1")
+    items = lme.build_corpus(entry, "session")
+    lme.import_memories(client, db_session, entry, items)
+    rows = dict(db_session.execute(text(
+        "SELECT metadata->>'corpus_id', created_at FROM memories WHERE repository_id = 'q1'"
+    )).all())
+    # The question is asked "now": the newest session is 10 days old, the update 10 days before that.
+    age = datetime.now(timezone.utc) - rows["answer_b"]
+    assert timedelta(days=9, hours=23) < age < timedelta(days=10, hours=2)
+    assert rows["answer_b"] - rows["answer_a"] == timedelta(days=10)
+    ranked = lme.memoria_rank(client, entry, {"strategy": "recency", "query": None})
+    assert ranked[0] == "answer_b"

@@ -15,6 +15,8 @@ from memoria.api.schemas import (
     CoreRefreshRequest,
     CoreRefreshResponse,
     CoreResponse,
+    MemoryBatchCreate,
+    MemoryBatchResponse,
     MemoryContextRequest,
     MemoryContextResponse,
     MemoryCreate,
@@ -114,6 +116,17 @@ def create_memory(
             for c in result.conflicts
         ],
     )
+
+
+@router.post("/batch", response_model=MemoryBatchResponse, status_code=201)
+def create_memories(
+    data: MemoryBatchCreate,
+    namespace: str = Depends(get_namespace),
+    service: MemoryService = Depends(get_memory_service),
+) -> MemoryBatchResponse:
+    """Store up to 500 memories in one request, e.g. to import existing history. They are
+    stored as given, without deduplication or contradiction checks."""
+    return MemoryBatchResponse(ids=[m.id for m in service.create_many(namespace, data.memories)])
 
 
 @router.post("/consolidate", response_model=ConsolidateResponse)

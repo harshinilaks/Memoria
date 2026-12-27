@@ -203,3 +203,23 @@ def test_health(client: TestClient) -> None:
 def test_ids_are_unique(client: TestClient) -> None:
     ids = {create(client, session_id=str(uuid4()), deduplicate=False)["id"] for _ in range(3)}
     assert len(ids) == 3
+
+
+def test_batch_create(client: TestClient) -> None:
+    item = {"content": "The API listens on port 8000", "memory_type": "fact", "agent_id": "a", "session_id": "s",
+            "repository_id": "r"}
+    response = client.post("/api/v1/memories/batch", json={"memories": [item, item, {**item, "verified": True, "metadata": {"k": 1}}]})
+    assert response.status_code == 201
+    ids = response.json()["ids"]
+    assert len(ids) == 3 and len(set(ids)) == 3  # stored as given: no deduplication
+    third = client.get(f"/api/v1/memories/{ids[2]}").json()
+    assert third["metadata"] == {"k": 1} and third["verified_at"] is not None
+    search = client.post("/api/v1/memories/search", json={"query": "which port", "repository_id": "r"}).json()
+    assert {r["memory"]["id"] for r in search["results"]} == set(ids)
+
+
+def test_batch_create_validation(client: TestClient) -> None:
+    item = {"content": "x", "memory_type": "fact", "agent_id": "a", "session_id": "s"}
+    assert client.post("/api/v1/memories/batch", json={"memories": []}).status_code == 422
+    assert client.post("/api/v1/memories/batch", json={"memories": [item] * 501}).status_code == 422
+    assert client.post("/api/v1/memories/batch", json={"memories": [{**item, "deduplicate": False}]}).status_code == 422

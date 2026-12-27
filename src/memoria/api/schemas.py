@@ -15,8 +15,8 @@ from memoria.database.models import MemoryStatus, MemoryType
 from memoria.retrieval.retriever import RetrievalStrategy
 
 
-class MemoryCreate(BaseModel):
-    """Request body for creating a memory. The namespace comes from the caller identity."""
+class MemoryFields(BaseModel):
+    """A memory as written by a client. The namespace comes from the caller identity."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -28,14 +28,32 @@ class MemoryCreate(BaseModel):
     source: Optional[str] = Field(None, max_length=500)
     importance_score: Optional[float] = Field(None, ge=0.0, le=1.0)
     metadata: dict[str, Any] = Field(default_factory=dict)
-    deduplicate: bool = Field(
-        True,
-        description="Merge into an existing near-duplicate active memory instead of storing a new one.",
-    )
     evidence: Optional[str] = Field(
         None, max_length=4000, description="How the claim is known, e.g. 'tests passed in session s3'."
     )
     verified: bool = Field(False, description="The claim was checked against evidence when stored.")
+
+
+class MemoryCreate(MemoryFields):
+    """Request body for creating a memory."""
+
+    deduplicate: bool = Field(
+        True,
+        description="Merge into an existing near-duplicate active memory instead of storing a new one.",
+    )
+
+
+class MemoryBatchCreate(BaseModel):
+    """Bulk import, e.g. of existing history. Memories are stored as given: no
+    deduplication or contradiction checks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    memories: list[MemoryFields] = Field(..., min_length=1, max_length=500)
+
+
+class MemoryBatchResponse(BaseModel):
+    ids: list[UUID] = Field(description="IDs of the stored memories, in request order.")
 
 
 class MemorySupersede(BaseModel):

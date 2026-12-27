@@ -37,7 +37,7 @@ def retrieval_markdown(result: dict[str, Any]) -> str:
     out = [
         "# Retrieval benchmark",
         "",
-        f"Dataset `{s['dataset']}`: {s['memories']} memories, {s['queries']} questions, {s['filler']} filler "
+        f"Dataset `{s.get('dataset', 'custom')}`: {s['memories']} memories, {s['queries']} questions, {s['filler']} filler "
         f"memories. k = {k}, context budget = {s['token_budget']} tokens, embedder `{s['embedder']}`, "
         f"token counter `{s['token_counter']}`.",
         "",
@@ -171,11 +171,59 @@ def learning_curves(result: dict[str, Any], min_sessions: int = 5) -> list[str]:
     return out
 
 
+def longmemeval_markdown(result: dict[str, Any]) -> str:
+    s = result["settings"]
+    out = [
+        "# LongMemEval retrieval",
+        "",
+        f"Dataset `{s.get('dataset', 'custom')}`: {s['questions']} questions, {s['retrieval_questions']} scored for retrieval "
+        "(abstention questions excluded, as in the official evaluation).",
+        "",
+        _run_line(result),
+    ]
+    session_cols = ["recall_any@5", "recall_all@5", "ndcg_any@5", "recall_any@10", "recall_all@10", "ndcg_any@10"]
+    turn_cols = ["recall_any@5", "recall_any@10", "recall_any@50", "ndcg_any@10", "recall_all@50"]
+    for granularity, by_system in result["retrieval"].items():
+        levels = [("turn", turn_cols), ("session", session_cols)] if granularity == "turn" else [("session", session_cols)]
+        for level, cols in levels:
+            title = f"{granularity.capitalize()} memories, scored at {level} level"
+            out += ["", f"## {title}", ""]
+            rows = [[f"`{system}`"] + [_num(agg["overall"].get(level, {}).get(c)) for c in cols]
+                    for system, agg in by_system.items()]
+            out.append(_table(["System", *cols], rows))
+        types = sorted({t for agg in by_system.values() for t in agg["by_type"]})
+        if types:
+            metric = "recall_all@10"
+            out += ["", f"Session-level {metric} by question type ({granularity} memories):", ""]
+            rows = [[f"`{system}`"] + [_num(agg["by_type"].get(t, {}).get("session", {}).get(metric)) for t in types]
+                    for system, agg in by_system.items()]
+            out.append(_table(["System", *types], rows))
+    out += ["", "## Latency per question (ms)", ""]
+    out.append(_table(["Step", "p50", "p95"], [
+        [name, _num(v["p50_ms"], 0), _num(v["p95_ms"], 0)] for name, v in result["latency"].items()
+    ]))
+    qa = result.get("qa")
+    if qa:
+        out += ["", "## QA accuracy", "",
+                f"Reader `{qa.get('reader')}` answered from the top {qa['top_k']} {qa['granularity']} memories of "
+                f"`{qa['system']}`; judge `{qa.get('judge')}` graded with the official prompts.", ""]
+        rows = [[c, str(v["questions"]), _pct(v["accuracy"])] for c, v in qa["by_type"].items()]
+        rows.append(["**overall**", str(len(qa["hypotheses"])), _pct(qa["accuracy"])])
+        out.append(_table(["Question type", "Questions", "Accuracy"], rows))
+    return "\n".join(out) + "\n"
+
+
+MARKDOWN = {"retrieval": retrieval_markdown, "agent": agent_markdown, "longmemeval": longmemeval_markdown}
+
+
 def write_result(result: dict[str, Any], out_dir: Path) -> tuple[Path, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     base = out_dir / f"{result['benchmark']}-{stamp}"
-    markdown = retrieval_markdown(result) if result["benchmark"] == "retrieval" else agent_markdown(result)
+    markdown = MARKDOWN[result["benchmark"]](result)
     base.with_suffix(".json").write_text(json.dumps(result, indent=2, default=str) + "\n")
     base.with_suffix(".md").write_text(markdown)
+    if result.get("qa"):
+        lines = [json.dumps({"question_id": h["question_id"], "hypothesis": h["hypothesis"]}) for h in result["qa"]["hypotheses"]]
+        base.with_suffix(".hypotheses.jsonl").write_text("\n".join(lines) + "\n")
     return base.with_suffix(".json"), base.with_suffix(".md")
