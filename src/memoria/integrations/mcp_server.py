@@ -26,6 +26,8 @@ from memoria.integrations.client import MemoriaAPIError, MemoriaClient
 
 MemoryTypeName = Literal["fact", "decision", "observation", "hypothesis"]
 StrategyName = Literal["hybrid", "similarity", "recency"]
+KEYWORD = Field(description="Also match exact words, e.g. a function name or error code.")
+TEMPORAL = Field(description="Favour memories from a time the query names, e.g. 'last week', 'in March'.")
 
 INSTRUCTIONS = """Memoria is persistent memory shared across your sessions.
 - At the start of a task, call `recall` with the task description.
@@ -137,11 +139,13 @@ def build_server(client: MemoriaClient, config: ServerConfig, core: str = "") ->
         query: Annotated[str, Field(description="What you need to know, e.g. the task description.")],
         token_budget: Annotated[Optional[int], Field(ge=1, le=100_000, description="Maximum tokens to return.")] = None,
         strategy: StrategyName = "hybrid",
+        keyword: Annotated[bool, KEYWORD] = False,
     ) -> str:
         """Relevant memories from earlier sessions as a context block that fits the token
         budget, with near-repeats left out."""
         body = {
             "query": query,
+            "keyword": keyword if strategy != "recency" else None,
             "token_budget": token_budget or config.token_budget,
             "strategy": strategy,
             "repository_id": config.repository_id,
@@ -157,10 +161,14 @@ def build_server(client: MemoriaClient, config: ServerConfig, core: str = "") ->
         top_k: Annotated[int, Field(ge=1, le=50)] = 5,
         strategy: StrategyName = "hybrid",
         memory_type: Optional[MemoryTypeName] = None,
+        keyword: Annotated[bool, KEYWORD] = False,
+        temporal: Annotated[bool, TEMPORAL] = False,
     ) -> str:
         """Ranked memories with their IDs, for superseding or forgetting them."""
         body = {
             "query": query,
+            "keyword": keyword if strategy != "recency" else None,
+            "temporal": temporal,
             "top_k": top_k,
             "strategy": strategy,
             "memory_type": memory_type,

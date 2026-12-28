@@ -270,3 +270,23 @@ def test_server_config_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert config.core_token_budget == 150
     monkeypatch.delenv("MEMORIA_RECALL_SIMILARITY_GAP")
     assert ServerConfig.from_env().recall_similarity_gap == 0.1
+
+
+def test_keyword_and_temporal_search(mcp: Callable[[], Client]) -> None:
+    async def scenario() -> dict[str, str]:
+        async with mcp() as c:
+            for i in range(8):
+                await c.call_tool("remember", {"content": f"general note {i} about the billing service"})
+            await c.call_tool("remember", {"content": "ERR_QUOTA_7 means the tenant hit its daily cap"})
+            keyword = text(await c.call_tool(
+                "search_memories", {"query": "ERR_QUOTA_7", "top_k": 1, "keyword": True}
+            ))
+            recalled = text(await c.call_tool("recall", {"query": "ERR_QUOTA_7", "keyword": True}))
+            temporal = text(await c.call_tool(
+                "search_memories", {"query": "billing notes from this week", "temporal": True}
+            ))
+            return locals()
+
+    r = run(scenario)
+    assert "ERR_QUOTA_7" in r["keyword"] and "ERR_QUOTA_7" in r["recalled"]
+    assert "billing service" in r["temporal"]

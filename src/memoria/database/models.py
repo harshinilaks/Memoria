@@ -95,9 +95,13 @@ class Memory(Base):
     embedding: Mapped[Optional["MemoryEmbedding"]] = relationship(
         back_populates="memory", cascade="all, delete-orphan", uselist=False
     )
+    search: Mapped[Any] = mapped_column(
+        TSVECTOR, Computed("to_tsvector('english', content)", persisted=True), deferred=True
+    )
 
     __table_args__ = (
         CheckConstraint("id != superseded_by_id", name="check_no_self_supersession"),
+        Index("idx_memories_search", "search", postgresql_using="gin"),
         Index("idx_namespace_status", "namespace", "status"),
         Index("idx_repository_session", "repository_id", "session_id"),
         Index("idx_agent_session", "agent_id", "session_id"),

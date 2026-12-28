@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from memoria.api.schemas import (
     MemoryCreate,
-    MemoryFields,
+    MemoryImport,
     MemorySupersede,
     MemoryUpdate,
     MemoryVerify,
@@ -117,7 +117,7 @@ class MemoryService:
         )
         return CreateResult(memory, conflicts=conflicts)
 
-    def create_many(self, namespace: str, items: "list[MemoryFields]") -> list[Memory]:
+    def create_many(self, namespace: str, items: "list[MemoryImport]") -> list[Memory]:
         """Store memories as given, embedded in one batch, without duplicate or conflict checks."""
         vectors = self.embedder.embed_documents([item.content for item in items])
         memories = []
@@ -126,8 +126,10 @@ class MemoryService:
                 namespace=namespace,
                 metadata_=item.metadata,
                 verified_at=_now() if item.verified else None,
-                **item.model_dump(exclude={"metadata", "verified"}),
+                **item.model_dump(exclude={"metadata", "verified", "created_at"}),
             )
+            if item.created_at is not None:
+                memory.created_at = memory.updated_at = item.created_at
             set_embedding(memory, self.embedder.model_name, vector)
             memories.append(memory)
         self.repository.add_all(memories)

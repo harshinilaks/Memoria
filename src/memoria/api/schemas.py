@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 from uuid import UUID
 
@@ -43,13 +43,28 @@ class MemoryCreate(MemoryFields):
     )
 
 
+def _utc(value: Optional[datetime]) -> Optional[datetime]:
+    """Times without a zone are taken as UTC."""
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+class MemoryImport(MemoryFields):
+    created_at: Optional[datetime] = Field(
+        None, description="When the memory was originally recorded, for importing history. Defaults to now."
+    )
+
+    _utc_created_at = field_validator("created_at")(_utc)
+
+
 class MemoryBatchCreate(BaseModel):
     """Bulk import, e.g. of existing history. Memories are stored as given: no
     deduplication or contradiction checks."""
 
     model_config = ConfigDict(extra="forbid")
 
-    memories: list[MemoryFields] = Field(..., min_length=1, max_length=500)
+    memories: list[MemoryImport] = Field(..., min_length=1, max_length=500)
 
 
 class MemoryBatchResponse(BaseModel):
@@ -233,15 +248,37 @@ class MemorySearchRequest(BaseModel):
         le=2.0,
         description="Drop results whose similarity is more than this below the best match's.",
     )
+    keyword: bool = Field(
+        False,
+        description="Also run full-text keyword search and merge its ranking with the strategy's "
+        "(reciprocal rank fusion). Helps with exact names and identifiers.",
+    )
+    temporal: bool = Field(
+        False,
+        description="Favour memories created in the time range a phrase in the query refers to, e.g. "
+        "'last week', 'in March', 'three days ago', relative to as_of or now. A preference, not a "
+        "filter: memories are often recorded after the event. Use created_after/created_before to filter.",
+    )
+    as_of: Optional[datetime] = Field(
+        None,
+        description="Search as of this time: only memories created by then, in the status they "
+        "had then, with recency measured from then.",
+    )
+    created_after: Optional[datetime] = None
+    created_before: Optional[datetime] = None
     repository_id: Optional[str] = None
     session_id: Optional[str] = None
     memory_type: Optional[MemoryType] = None
     status: MemoryStatus = MemoryStatus.ACTIVE
 
+    _utc_times = field_validator("as_of", "created_after", "created_before")(_utc)
+
     @model_validator(mode="after")
     def query_required_for_semantic_strategies(self) -> "MemorySearchRequest":
         if self.query is None and self.strategy is not RetrievalStrategy.RECENCY:
             raise ValueError(f"query is required for strategy '{self.strategy.value}'")
+        if self.keyword and self.strategy is RetrievalStrategy.RECENCY:
+            raise ValueError("keyword search applies to the similarity and hybrid strategies")
         return self
 
 
@@ -258,6 +295,13 @@ class MemorySearchResult(BaseModel):
     recency: float
     importance: float
     tokens: int = Field(description="Tokens this memory uses in the rendered context.")
+    keyword: Optional[float] = Field(None, description="Full-text rank, if keyword search matched.")
+
+
+class TimeRangeResponse(BaseModel):
+    start: Optional[datetime]
+    end: Optional[datetime]
+    phrase: str = Field(description="The phrase in the query the range comes from.")
 
 
 class MemorySearchResponse(BaseModel):
@@ -266,6 +310,9 @@ class MemorySearchResponse(BaseModel):
     strategy: RetrievalStrategy
     total_tokens: int
     omitted_for_budget: int = Field(0, description="Candidates left out because they did not fit the budget.")
+    time_range: Optional[TimeRangeResponse] = Field(
+        None, description="The time range `temporal` found in the query, if any."
+    )
 
 
 class MemoryContextResponse(MemorySearchResponse):

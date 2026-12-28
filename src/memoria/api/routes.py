@@ -31,6 +31,7 @@ from memoria.api.schemas import (
     MemoryUpdate,
     MemoryVerify,
     SupersedeResponse,
+    TimeRangeResponse,
 )
 from memoria.core.config import settings
 from memoria.database.models import MemoryStatus, MemoryType
@@ -269,11 +270,16 @@ def _retrieve(retriever: MemoryRetriever, namespace: str, request: MemorySearchR
             session_id=request.session_id,
             memory_type=request.memory_type,
             status=request.status,
+            created_after=request.created_after,
+            created_before=request.created_before,
         ),
         strategy=request.strategy,
         diversity=request.diversity,
         token_budget=request.token_budget,
         similarity_gap=request.similarity_gap,
+        keyword=request.keyword,
+        temporal=request.temporal,
+        as_of=request.as_of,
     )
 
 
@@ -287,6 +293,7 @@ def _search_fields(retriever: MemoryRetriever, request: MemorySearchRequest, res
                 recency=r.recency,
                 importance=r.importance,
                 tokens=r.tokens,
+                keyword=r.keyword,
             )
             for r in result.results
         ],
@@ -294,6 +301,7 @@ def _search_fields(retriever: MemoryRetriever, request: MemorySearchRequest, res
         "strategy": request.strategy,
         "total_tokens": result.total_tokens,
         "omitted_for_budget": result.omitted_for_budget,
+        "time_range": TimeRangeResponse(**vars(result.time_range)) if result.time_range else None,
     }
 
 

@@ -61,6 +61,10 @@ MEMORIA_SYSTEMS = {
     "memoria-similarity": {"strategy": "similarity"},
     "memoria-hybrid": {"strategy": "hybrid"},
     "memoria-hybrid+diversity": {"strategy": "hybrid", "diversity": 0.3},
+    "memoria-similarity+keyword": {"strategy": "similarity", "keyword": True},
+    "memoria-hybrid+keyword": {"strategy": "hybrid", "keyword": True},
+    "memoria-similarity+temporal": {"strategy": "similarity", "temporal": True},
+    "memoria-similarity+keyword+temporal": {"strategy": "similarity", "keyword": True, "temporal": True},
 }
 SYSTEMS = (*MEMORIA_SYSTEMS, "memoria-transcripts", "bm25")
 
@@ -278,11 +282,14 @@ def _check(response: httpx.Response) -> Any:
     return response.json()
 
 
-def import_memories(http: httpx.Client, db: Session, entry: dict[str, Any], items: Sequence[CorpusItem]) -> None:
-    """Store the corpus as memories of repository = question ID, dated so that the
-    question is asked now (recency ranking sees the real gaps between sessions)."""
-    shift = datetime.now(UTC) - parse_date(entry["question_date"])
-    rows = []
+def asked_at(entry: dict[str, Any]) -> datetime:
+    """When the question is asked: its date, or the newest session's if that is later
+    (some sessions are dated a few hours after the question on the same day)."""
+    return max(parse_date(d) for d in (entry["question_date"], *entry["haystack_dates"]))
+
+
+def import_memories(http: httpx.Client, entry: dict[str, Any], items: Sequence[CorpusItem]) -> None:
+    """Store the corpus as memories of repository = question ID, created at their session dates."""
     for start in range(0, len(items), BATCH):
         chunk = items[start:start + BATCH]
         body = {"memories": [{
@@ -291,12 +298,10 @@ def import_memories(http: httpx.Client, db: Session, entry: dict[str, Any], item
             "agent_id": AGENT_ID,
             "session_id": item.session_id,
             "repository_id": entry["question_id"],
+            "created_at": parse_date(item.date).isoformat(),
             "metadata": {"corpus_id": item.id},
         } for item in chunk]}
-        ids = _check(http.post(f"{API}/batch", json=body))["ids"]
-        rows += [{"id": str(i), "t": parse_date(item.date) + shift} for i, item in zip(ids, chunk)]
-    db.execute(text("UPDATE memories SET created_at = :t, updated_at = :t WHERE id = :id"), rows)
-    db.commit()
+        _check(http.post(f"{API}/batch", json=body))
 
 
 def import_transcripts(http: httpx.Client, entry: dict[str, Any], items: Sequence[CorpusItem]) -> None:
@@ -315,7 +320,8 @@ def import_transcripts(http: httpx.Client, entry: dict[str, Any], items: Sequenc
 
 
 def memoria_rank(http: httpx.Client, entry: dict[str, Any], options: dict[str, Any]) -> list[str]:
-    body = {"query": entry["question"], "repository_id": entry["question_id"], "top_k": SEARCH_K, **options}
+    body = {"query": entry["question"], "repository_id": entry["question_id"], "top_k": SEARCH_K,
+            "as_of": asked_at(entry).isoformat(), **options}
     results = _check(http.post(f"{API}/search", json=body))["results"]
     return [r["memory"]["metadata"]["corpus_id"] for r in results]
 
@@ -463,7 +469,7 @@ def run_longmemeval(
             items = build_corpus(entry, granularity)
             started = time.perf_counter()
             if any(s in MEMORIA_SYSTEMS for s in systems):
-                import_memories(http, db, entry, items)
+                import_memories(http, entry, items)
             if "memoria-transcripts" in systems:
                 import_transcripts(http, entry, items if granularity == "turn" else build_corpus(entry, "turn"))
             latency[f"import_{granularity}"].append(time.perf_counter() - started)

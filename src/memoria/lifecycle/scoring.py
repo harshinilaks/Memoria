@@ -37,7 +37,9 @@ def recency(updated_at: datetime, now: datetime, half_life_days: float) -> float
 
 
 def score(memory: Memory, similarity: float, now: datetime, policy: LifecyclePolicy) -> ScoreBreakdown:
-    rec = recency(memory.updated_at, now, policy.recency_half_life_days)
+    # Searching as of a past time: a later change isn't known yet, so age from creation.
+    changed = memory.updated_at if memory.updated_at <= now else memory.created_at
+    rec = recency(changed, now, policy.recency_half_life_days)
     imp = effective_importance(memory, policy)
     total_weight = policy.similarity_weight + policy.recency_weight + policy.importance_weight
     blended = (

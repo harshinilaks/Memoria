@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from typing import Any
 
 import anyio
@@ -24,7 +24,7 @@ def test_retrieval_benchmark(client: TestClient, db_session: Session, tmp_path) 
 
     assert result["settings"]["embedder"] == "hashing-bow-v1"
     configs = {c["name"]: c for c in result["configs"]}
-    assert set(configs) == {"similarity", "hybrid", "hybrid+diversity", "hybrid+diversity+gap", "recency"}
+    assert set(configs) == {"similarity", "hybrid", "hybrid+keyword", "hybrid+diversity", "hybrid+diversity+gap", "recency"}
     for config in configs.values():
         assert len(config["queries"]) == len(dataset.queries)
         assert config["leaked"] == 0
@@ -204,18 +204,16 @@ def test_longmemeval_benchmark(client: TestClient, db_session: Session, tmp_path
     assert "## QA accuracy" in longmemeval_markdown(result) and "`bm25`" in md_path.read_text()
 
 
-def test_longmemeval_backdates_memories(client: TestClient, db_session: Session) -> None:
+def test_longmemeval_imports_history_and_searches_as_of_the_question(client: TestClient, db_session: Session) -> None:
     from memoria.benchmarks import longmemeval as lme
 
     entry = lme_entry("q1")
     items = lme.build_corpus(entry, "session")
-    lme.import_memories(client, db_session, entry, items)
+    lme.import_memories(client, entry, items)
     rows = dict(db_session.execute(text(
         "SELECT metadata->>'corpus_id', created_at FROM memories WHERE repository_id = 'q1'"
     )).all())
-    # The question is asked "now": the newest session is 10 days old, the update 10 days before that.
-    age = datetime.now(timezone.utc) - rows["answer_b"]
-    assert timedelta(days=9, hours=23) < age < timedelta(days=10, hours=2)
     assert rows["answer_b"] - rows["answer_a"] == timedelta(days=10)
+    assert rows["answer_b"] == lme.parse_date(entry["haystack_dates"][-1])
     ranked = lme.memoria_rank(client, entry, {"strategy": "recency", "query": None})
     assert ranked[0] == "answer_b"

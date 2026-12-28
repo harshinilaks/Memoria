@@ -4,10 +4,33 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import func, select, text, update
-from sqlalchemy.orm import Session
+from sqlalchemy import ColumnElement, Select, and_, func, or_, select, text, update
+from sqlalchemy.orm import Session, aliased
 
 from memoria.database.models import Memory, MemoryEmbedding, MemoryStatus, MemoryType
+from memoria.transcripts.repository import or_query
+
+# ts_rank normalization: divide by 1 + log(document length), so long memories don't win
+# just by containing more words.
+TS_RANK_NORMALIZATION = 1
+
+
+def status_at(status: MemoryStatus, as_of: Optional[datetime]) -> ColumnElement[bool]:
+    """Memories that had `status` at `as_of` (now if None). A superseded memory was still
+    active before its replacement was created; archiving isn't dated, so it counts as is."""
+    if as_of is None:
+        return Memory.status == status
+    replacement = aliased(Memory)
+    replaced_later = (
+        select(replacement.id)
+        .where(replacement.id == Memory.superseded_by_id, replacement.created_at > as_of)
+        .exists()
+    )
+    if status is MemoryStatus.ACTIVE:
+        return or_(Memory.status == status, and_(Memory.status == MemoryStatus.SUPERSEDED, replaced_later))
+    if status is MemoryStatus.SUPERSEDED:
+        return and_(Memory.status == status, ~replaced_later)
+    return Memory.status == status
 
 
 class MemoryRepository:
@@ -85,6 +108,9 @@ class MemoryRepository:
         session_id: Optional[str] = None,
         memory_type: Optional[MemoryType] = None,
         min_similarity: Optional[float] = None,
+        created_after: Optional[datetime] = None,
+        created_before: Optional[datetime] = None,
+        as_of: Optional[datetime] = None,
         limit: int = 10,
     ) -> list[tuple[Memory, float]]:
         """Nearest memories by cosine similarity, most similar first.
@@ -96,20 +122,14 @@ class MemoryRepository:
         query = (
             select(Memory, (1 - distance).label("similarity"))
             .join(MemoryEmbedding)
-            .where(
-                Memory.namespace == namespace,
-                Memory.status == status,
-                MemoryEmbedding.model == model,
-            )
+            .where(MemoryEmbedding.model == model)
         )
         if exact_repository:
             query = query.where(Memory.repository_id.is_not_distinct_from(repository_id))
-        elif repository_id is not None:
-            query = query.where(Memory.repository_id == repository_id)
-        if session_id is not None:
-            query = query.where(Memory.session_id == session_id)
-        if memory_type is not None:
-            query = query.where(Memory.memory_type == memory_type)
+            repository_id = None
+        query = _scope(
+            query, namespace, status, repository_id, session_id, memory_type, created_after, created_before, as_of
+        )
         if min_similarity is not None:
             query = query.where(distance <= 1 - min_similarity)
         query = query.order_by(distance, Memory.id).limit(limit)
@@ -127,18 +147,46 @@ class MemoryRepository:
         repository_id: Optional[str] = None,
         session_id: Optional[str] = None,
         memory_type: Optional[MemoryType] = None,
+        created_after: Optional[datetime] = None,
+        created_before: Optional[datetime] = None,
+        as_of: Optional[datetime] = None,
         limit: int = 10,
     ) -> Sequence[Memory]:
         """Most recently changed memories first."""
-        query = select(Memory).where(Memory.namespace == namespace, Memory.status == status)
-        if repository_id is not None:
-            query = query.where(Memory.repository_id == repository_id)
-        if session_id is not None:
-            query = query.where(Memory.session_id == session_id)
-        if memory_type is not None:
-            query = query.where(Memory.memory_type == memory_type)
+        query = _scope(
+            select(Memory), namespace, status, repository_id, session_id, memory_type,
+            created_after, created_before, as_of,
+        )
         query = query.order_by(Memory.updated_at.desc(), Memory.id).limit(limit)
         return self.db.execute(query).scalars().all()
+
+    def keyword(
+        self,
+        namespace: str,
+        query: str,
+        *,
+        status: MemoryStatus = MemoryStatus.ACTIVE,
+        repository_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        memory_type: Optional[MemoryType] = None,
+        created_after: Optional[datetime] = None,
+        created_before: Optional[datetime] = None,
+        as_of: Optional[datetime] = None,
+        limit: int = 10,
+    ) -> list[tuple[Memory, float]]:
+        """Full-text matches (Postgres `english` configuration) containing any word of
+        `query`, best `ts_rank` first."""
+        terms = or_query(query)
+        if not terms:
+            return []
+        tsquery = func.websearch_to_tsquery("english", terms)
+        rank = func.ts_rank(Memory.search, tsquery, TS_RANK_NORMALIZATION)
+        stmt = _scope(
+            select(Memory, rank.label("rank")).where(Memory.search.op("@@")(tsquery)),
+            namespace, status, repository_id, session_id, memory_type, created_after, created_before, as_of,
+        )
+        rows = self.db.execute(stmt.order_by(rank.desc(), Memory.id).limit(limit)).all()
+        return [(memory, float(r)) for memory, r in rows]
 
     def embeddings(self, memory_ids: Sequence[str], model: str) -> dict[str, Any]:
         """Stored vectors (numpy arrays) for the given memories and model."""
@@ -205,3 +253,30 @@ class MemoryRepository:
         if core_only:
             query = query.where(Memory.core.is_(True))
         return self.db.execute(query.order_by(Memory.created_at, Memory.id)).scalars().all()
+
+
+def _scope(
+    query: Select,
+    namespace: str,
+    status: MemoryStatus,
+    repository_id: Optional[str],
+    session_id: Optional[str],
+    memory_type: Optional[MemoryType],
+    created_after: Optional[datetime],
+    created_before: Optional[datetime],
+    as_of: Optional[datetime],
+) -> Select:
+    query = query.where(Memory.namespace == namespace, status_at(status, as_of))
+    if repository_id is not None:
+        query = query.where(Memory.repository_id == repository_id)
+    if session_id is not None:
+        query = query.where(Memory.session_id == session_id)
+    if memory_type is not None:
+        query = query.where(Memory.memory_type == memory_type)
+    if created_after is not None:
+        query = query.where(Memory.created_at >= created_after)
+    if created_before is not None:
+        query = query.where(Memory.created_at <= created_before)
+    if as_of is not None:
+        query = query.where(Memory.created_at <= as_of)
+    return query

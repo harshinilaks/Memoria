@@ -1,6 +1,6 @@
 # Memoria
 
-Memoria is a persistent memory infrastructure service for AI agents. It provides a FastAPI service backed by PostgreSQL with namespace-isolated memory CRUD (Phase 1), semantic search over memories using local embeddings and pgvector (Phase 2), and lifecycle management: deduplication, contradiction detection, supersession, recency- and importance-aware ranking, and consolidation (Phase 3), and context-budget optimization: token counting, multiple retrieval strategies, budget-constrained and redundancy-aware selection (Phase 4), and agent integration: an MCP server exposing memory tools and an example coding agent that keeps knowledge across independent sessions (Phase 5), and reproducible benchmarks of retrieval quality and coding-agent outcomes with and without memory (Phase 6), and memory maintenance grounded in what actually happened: searchable session transcripts, verification and provenance, optimistic version checks, a recall relevance cutoff, token-capped core memory loaded at session start, and offline "dreaming" that checks memories against transcripts (Phase 7).
+Memoria is a persistent memory infrastructure service for AI agents. It provides a FastAPI service backed by PostgreSQL with namespace-isolated memory CRUD (Phase 1), semantic search over memories using local embeddings and pgvector (Phase 2), and lifecycle management: deduplication, contradiction detection, supersession, recency- and importance-aware ranking, and consolidation (Phase 3), and context-budget optimization: token counting, multiple retrieval strategies, budget-constrained and redundancy-aware selection (Phase 4), and agent integration: an MCP server exposing memory tools and an example coding agent that keeps knowledge across independent sessions (Phase 5), and reproducible benchmarks of retrieval quality and coding-agent outcomes with and without memory (Phase 6), and memory maintenance grounded in what actually happened: searchable session transcripts, verification and provenance, optimistic version checks, a recall relevance cutoff, token-capped core memory loaded at session start, and offline "dreaming" that checks memories against transcripts (Phase 7), and results on the public LongMemEval benchmark with batch import (Phase 8), and keyword + vector search merged by reciprocal rank fusion, plus time-aware search: `as_of`, date filters and time phrases like "last week" (Phase 9).
 
 ## Architecture
 
@@ -55,6 +55,13 @@ Search fetches the nearest `max(40, 4 × top_k)` memories (up to 200) by similar
 - **recency** = `0.5 ^ (days since updated_at / 30)`: 1.0 when just written or reinforced, 0.5 after 30 days.
 - **importance** = `importance_score`, or a default by type when unset (fact and decision 0.6, observation 0.5, hypothesis 0.3), plus 0.05 per reinforcement, capped at 1.
 - Each result includes `score`, `similarity`, `recency` and `importance`. Weights and the half-life are configurable.
+
+### Keyword and time-aware search
+
+- **Keyword search.** `memories.search` is a generated `tsvector` (Postgres `english` configuration) with a GIN index. With `"keyword": true`, search also runs a full-text query that matches any word of the question, ranked by `ts_rank`, and merges that ranking with the strategy's by reciprocal rank fusion (Cormack et al., 2009): each memory scores `Σ 1 / (60 + rank)` over the rankings it appears in, scaled so first place in both is 1. Fusing ranks avoids comparing cosine similarities with `ts_rank` values, which are on different scales. Full-text matches that vector search missed join the candidates, which helps with exact names and identifiers (`round_cents`, `ERR_QUOTA_7`). Results report their full-text rank as `keyword`. It works with `similarity` and `hybrid`.
+- **`as_of`.** Searches the memories as they were at that time: only memories created by then, superseded memories counted as active if their replacement came later, and recency measured from then. Batch import accepts `created_at`, so history can be imported with its real dates. Archiving isn't dated, so archived memories stay archived.
+- **Date filters.** `created_after` and `created_before` restrict results to a creation-time range.
+- **Time phrases.** With `"temporal": true`, a rule-based parser looks for a time phrase in the query ("past three months", "two weeks ago", "last Saturday", "in March", "since February", "yesterday", "this week") and resolves it relative to `as_of` or now. Memories created in that range join the candidates and get a second ranking, fused like keyword search. It is a preference, not a filter: people often mention an event days after it happened, so a strict filter would drop the session that holds the answer (it would for 27 of the 62 LongMemEval questions that have such a phrase). "How many weeks ago did I...?" asks for a duration, so it gets no range. The response's `time_range` shows the phrase and range used.
 
 ### Context budgets
 
@@ -120,8 +127,8 @@ Each server process is one agent session. It is configured by environment variab
 | Tool | API call | Returns |
 |---|---|---|
 | `remember` | `POST /memories` | The new ID, or the existing one it merged into, plus possible contradictions |
-| `recall` | `POST /memories/context` | A context block that fits the token budget (no IDs) |
-| `search_memories` | `POST /memories/search` | Ranked memories with IDs |
+| `recall` | `POST /memories/context` | A context block that fits the token budget (no IDs); `keyword` adds full-text matching |
+| `search_memories` | `POST /memories/search` | Ranked memories with IDs; `keyword` and `temporal` as in the API |
 | `supersede_memory` | `POST /memories/{id}/supersede` | Old and replacement IDs |
 | `forget_memory` | `DELETE /memories/{id}` | Confirmation (archived, not deleted) |
 | `memory_history` | `GET /memories/{id}/history` | The version chain |
@@ -265,9 +272,10 @@ Simulated agent, fastembed, 1 repeat:
 [LongMemEval](https://github.com/xiaowu0162/LongMemEval) (Wu et al., ICLR 2025) is a public benchmark for long-term memory in chat assistants, so results can be compared with other systems. Each of its 500 questions comes with its own chat history: about 50 timestamped sessions in LongMemEval_S, with labels for the turns and sessions that hold the answer. The questions test information extraction, multi-session reasoning, knowledge updates, temporal reasoning and abstention ("I don't know"). `memoria-bench longmemeval` downloads the cleaned LongMemEval_S data (MIT licence) to `~/.cache/memoria/longmemeval` on first use.
 
 For each question:
-1. **Import:** the user side of the history goes into Memoria through `POST /memories/batch`, one memory per user turn or per session (`--granularity`), in a repository named after the question. Memories are backdated so the question is asked now and the real gaps between sessions remain, which recency ranking needs for knowledge-update questions. The same turns are also appended as transcripts.
+1. **Import:** the user side of the history goes into Memoria through `POST /memories/batch`, one memory per user turn or per session (`--granularity`), in a repository named after the question. Each memory gets its session's date as `created_at`, and searches run with `as_of` set to the question date (or the newest session's, when a session is dated later the same day), so recency ranking sees the real gaps between sessions, which knowledge-update questions need. The same turns are also appended as transcripts.
 2. **Search:** the question runs through each system (`--systems`), keeping the top 50:
    - `memoria-similarity`, `memoria-hybrid` and `memoria-hybrid+diversity` (memory search);
+   - `+keyword` and `+temporal` variants (see [Keyword and time-aware search](#keyword-and-time-aware-search));
    - `memoria-transcripts` (Phase 7 full-text transcript search);
    - `bm25`, the paper's `flat-bm25` baseline (Okapi BM25 on whitespace tokens, as in `rank_bm25`).
 3. **Score:** the official retrieval metrics, `recall_any@k` (at least one answer unit retrieved), `recall_all@k` (all of them) and `ndcg_any@k`, ported from the official evaluation code. Turn rankings are scored at turn level and converted to session level. As in the official evaluation, abstention questions are excluded from retrieval scores. Results are also broken down by question type.
@@ -279,19 +287,26 @@ Embeddings are cached in `~/.cache/memoria/longmemeval`, so later runs skip re-e
 <!-- LONGMEMEVAL_RESULTS -->
 Full LongMemEval_S, fastembed `bge-small-en-v1.5`: 500 questions, 419 scored (abstention questions excluded). `recall_all@10` means every evidence session was in the top 10:
 
-| System | Session memories | Turn memories, scored by session | Turn memories, `recall_any@5` by turn |
+| System | Session memories | Turn memories, scored by session | Turn memories, `ndcg_any@10` by session |
 |---|---|---|---|
-| `memoria-similarity` | 0.94 | 0.89 | 0.88 |
-| `memoria-hybrid` | 0.91 | 0.87 | 0.87 |
-| `memoria-transcripts` | 0.89 | 0.81 | 0.87 |
-| `bm25` (paper baseline) | 0.82 | 0.64 | 0.72 |
-| `memoria-hybrid+diversity` | 0.57 | 0.52 | 0.74 |
+| `memoria-similarity+keyword+temporal` | 0.96 | 0.92 | 0.76 |
+| `memoria-similarity+keyword` | 0.96 | 0.91 | 0.75 |
+| `memoria-hybrid+keyword` | 0.95 | 0.90 | 0.75 |
+| `memoria-similarity` | 0.94 | 0.89 | 0.69 |
+| `memoria-similarity+temporal` | 0.93 | 0.89 | 0.69 |
+| `memoria-hybrid` | 0.91 | 0.87 | 0.68 |
+| `memoria-transcripts` | 0.89 | 0.81 | 0.70 |
+| `bm25` (paper baseline) | 0.82 | 0.64 | 0.57 |
+| `memoria-hybrid+diversity` | 0.57 | 0.53 | 0.52 |
 
 - **Embeddings beat BM25,** most on multi-session questions (0.93 vs 0.70 with session memories), where the question shares few words with the evidence.
-- **Recency costs on knowledge updates.** `hybrid` finds both the old and the updated session less often than `similarity` (0.86 vs 0.97 with session memories), because it ranks the older one lower. That suits answering, which needs the current value, but these retrieval metrics count the old session too.
+- **Keyword fusion helps both.** Adding full-text ranks to `similarity` lifts turn-level `ndcg_any@10` from 0.69 to 0.75 and `recall_all@10` from 0.89 to 0.91, at about 4 ms per search. Knowledge-update and single-session-user questions reach 1.00. The cost is preference questions (0.97 to 0.80 with turn memories): they rarely share words with the session that holds the preference, so full-text matches push it down.
+- **Time phrases help only together with keyword search.** The parser finds a phrase in 62 of the 419 questions. On those, with turn memories, `similarity+keyword+temporal` scores 0.84 `recall_all@10` vs 0.77 for `similarity+keyword`, and temporal-reasoning questions overall go from 0.88 to 0.91. Without keyword search the same preference lowers those 62 questions from 0.79 to 0.76: the in-range memories it adds push out evidence recorded outside the range. A strict date filter would have been worse, since 27 of the 62 have evidence outside the range.
+- **Recency costs on knowledge updates.** `hybrid` finds both the old and the updated session less often than `similarity` (0.86 vs 0.97 with session memories), because it ranks the older one lower. That suits answering, which needs the current value, but these retrieval metrics count the old session too. With keyword fusion, both find all of them (1.00).
 - **Diversity hurts here.** LongMemEval often needs several similar sessions (the old and the new fact), which MMR treats as redundant.
-- **Transcript search misses preferences** (0.53): preference questions rarely repeat the words of the session that holds the preference, and full-text search needs them to.
-- **Latency per question:** search p50 is 61 ms (`similarity`) and 13 ms (transcripts); importing the 48 sessions takes 0.7 s with cached embeddings.
+- **Transcript search misses preferences** (0.53), for the same reason as keyword fusion.
+- **`as_of` reproduces Phase 8.** Phase 8 backdated memories directly in the database; this run imports real dates and searches with `as_of` instead, and every Phase 8 system scores the same (diversity within 0.01, since MMR breaks ties differently).
+- **Latency per question:** search p50 is 61 ms (`similarity`), 65 ms (`+keyword`), 66 ms (`+keyword+temporal`) and 13 ms (transcripts); importing the 48 sessions takes 0.7 s with cached embeddings.
 
 QA accuracy, the paper's headline metric, needs a reader model and hasn't been run.
 
@@ -372,6 +387,16 @@ curl -X POST http://localhost:8000/api/v1/memories/search \
   -H "Content-Type: application/json" \
   -d '{"strategy": "recency", "repository_id": "memoria", "top_k": 5}'
 
+# Keyword + vector search, as of a past date, favouring memories from the time the query names
+curl -X POST http://localhost:8000/api/v1/memories/search \
+  -H "Content-Type: application/json" \
+  -d '{"query": "what did we change about round_cents last week?", "keyword": true, "temporal": true, "as_of": "2026-11-20T00:00:00Z"}'
+
+# Only memories created in a date range
+curl -X POST http://localhost:8000/api/v1/memories/search \
+  -H "Content-Type: application/json" \
+  -d '{"query": "deploys", "created_after": "2026-10-01T00:00:00Z", "created_before": "2026-11-01T00:00:00Z"}'
+
 # Context block that fits a token budget
 curl -X POST http://localhost:8000/api/v1/memories/context \
   -H "Content-Type: application/json" \
@@ -402,7 +427,7 @@ curl -X POST http://localhost:8000/api/v1/transcripts/search \
 
 # Import up to 500 memories at once (stored as given: no deduplication or contradiction checks)
 curl -X POST localhost:8000/api/v1/memories/batch -H 'Content-Type: application/json' \
-  -d '{"memories": [{"content": "Prefers dark mode", "memory_type": "fact", "agent_id": "importer", "session_id": "chat-1"}]}'
+  -d '{"memories": [{"content": "Prefers dark mode", "memory_type": "fact", "agent_id": "importer", "session_id": "chat-1", "created_at": "2025-03-02T10:00:00Z"}]}'
 
 # Health (includes a database check; returns 503 if the database is unreachable)
 curl http://localhost:8000/health
