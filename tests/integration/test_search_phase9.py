@@ -123,9 +123,9 @@ def test_temporal_phrase_prefers_range_without_filtering(client: TestClient) -> 
 def test_temporal_brings_in_range_memories_into_the_candidates(client: TestClient) -> None:
     batch(client, *[(f"plant care note {i}", NOW - timedelta(days=300)) for i in range(30)])
     batch(client, ("watered the orchid", NOW - timedelta(days=3)))
-    body = search(client, "plant care note this week", temporal=True, strategy="similarity", top_k=3)
+    body = search(client, "plant care note in the past two weeks", temporal=True, strategy="similarity", top_k=3)
     assert "watered the orchid" in contents(body)
-    assert "watered the orchid" not in contents(search(client, "plant care note this week", top_k=3))
+    assert "watered the orchid" not in contents(search(client, "plant care note in the past two weeks", top_k=3))
 
 
 def test_temporal_relative_to_as_of(client: TestClient) -> None:
